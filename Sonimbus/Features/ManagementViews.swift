@@ -378,3 +378,344 @@ struct PlaylistEditView: View {
         isSaving = false
     }
 }
+
+struct TrackCollectionSearchView: View {
+    @Environment(\.dismiss) private var dismiss
+
+    let title: String
+    let tracks: [Track]
+    var extraSearchTextByID: [Int: String] = [:]
+    let onSelect: (Track) -> Void
+
+    @State private var query = ""
+
+    private var filteredTracks: [Track] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return Array(tracks.prefix(100)) }
+        return tracks.filter { track in
+            TrackSearchFilter.matches(
+                track,
+                query: trimmed,
+                extraText: extraSearchTextByID[track.id]
+            )
+        }
+    }
+
+    var body: some View {
+        let matches = filteredTracks
+        VStack(spacing: 24) {
+            HStack(spacing: 24) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("在《\(title)》中搜索")
+                        .font(.system(size: 46, weight: .bold, design: .rounded))
+                        .lineLimit(1)
+                    Text("共 \(tracks.count) 首歌曲 · 选中后将从该曲目开始播放完整列表")
+                        .font(.headline)
+                        .foregroundStyle(TVTheme.secondaryText)
+                }
+                Spacer()
+                Button("返回") { dismiss() }
+                    .buttonStyle(TVPillButtonStyle())
+            }
+            .padding(.horizontal, TVTheme.horizontalPadding)
+            .padding(.top, 38)
+
+            TextField("输入歌名、歌手、专辑或文件名筛选", text: $query)
+                .font(.title2)
+                .padding(.horizontal, TVTheme.horizontalPadding)
+
+            if matches.isEmpty {
+                EmptyStateView(
+                    title: "没有找到匹配的歌曲",
+                    message: "换一个关键词试试。",
+                    symbol: "magnifyingglass"
+                )
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 9) {
+                        ForEach(Array(matches.prefix(200).enumerated()), id: \.offset) { offset, track in
+                            Button {
+                                onSelect(track)
+                                dismiss()
+                            } label: {
+                                HStack(spacing: 18) {
+                                    Text("\(offset + 1)")
+                                        .font(.system(size: 26, weight: .medium, design: .rounded).monospacedDigit())
+                                        .opacity(0.58)
+                                        .frame(width: 52)
+                                    ArtworkView(
+                                        url: track.album.picUrl.flatMap { ArtworkURL.make($0, size: 160) },
+                                        cornerRadius: 10
+                                    )
+                                    .frame(width: 60, height: 60)
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(track.name)
+                                            .font(.system(size: 29, weight: .semibold, design: .rounded))
+                                            .lineLimit(1)
+                                        Text(
+                                            track.artistNames + (track.album.name.isEmpty ? "" : " · \(track.album.name)")
+                                        )
+                                        .font(.system(size: 21, design: .rounded))
+                                        .opacity(0.62)
+                                        .lineLimit(1)
+                                    }
+                                    Spacer()
+                                    Text(DisplayFormatter.duration(track.duration))
+                                        .font(.system(size: 23, design: .rounded).monospacedDigit())
+                                        .opacity(0.62)
+                                }
+                                .padding(.horizontal, 18)
+                                .frame(height: 82)
+                            }
+                            .buttonStyle(TrackRowButtonStyle())
+                        }
+                    }
+                    .padding(.horizontal, TVTheme.horizontalPadding)
+                    .padding(.bottom, 70)
+                }
+            }
+        }
+        .background(TVBackground(tint: .indigo))
+        .onExitCommand { dismiss() }
+    }
+}
+
+struct SongCommentsView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(AccountStore.self) private var account
+
+    let track: Track
+
+    @State private var hotComments: [SongComment] = []
+    @State private var comments: [SongComment] = []
+    @State private var total = 0
+    @State private var hasMore = false
+    @State private var isLoading = true
+    @State private var isLoadingMore = false
+    @State private var errorMessage: String?
+    @State private var pendingLikeIDs = Set<Int>()
+
+    var body: some View {
+        VStack(spacing: 24) {
+            HStack(spacing: 24) {
+                ArtworkView(
+                    url: track.album.picUrl.flatMap { ArtworkURL.make($0, size: 160) },
+                    cornerRadius: 14
+                )
+                .frame(width: 84, height: 84)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("歌曲评论")
+                        .font(.system(size: 46, weight: .bold, design: .rounded))
+                    Text("\(track.name) · \(track.artistNames)\(total > 0 ? " · 共 \(DisplayFormatter.playCount(total)) 条" : "")")
+                        .font(.headline)
+                        .foregroundStyle(TVTheme.secondaryText)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Button("返回") { dismiss() }
+                    .buttonStyle(TVPillButtonStyle())
+            }
+            .padding(.horizontal, TVTheme.horizontalPadding)
+            .padding(.top, 38)
+            .focusSection()
+
+            Group {
+                if isLoading {
+                    LoadStateView(title: "正在载入评论")
+                } else if let errorMessage, hotComments.isEmpty, comments.isEmpty {
+                    LoadStateView(title: "暂时无法载入评论", message: errorMessage) {
+                        Task { await loadInitial() }
+                    }
+                } else if hotComments.isEmpty && comments.isEmpty {
+                    EmptyStateView(
+                        title: "这首歌还没有评论",
+                        message: "去网易云音乐 App 留下第一条热评吧。",
+                        symbol: "text.bubble"
+                    )
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 18) {
+                            if !hotComments.isEmpty {
+                                Text("热门评论")
+                                    .font(.title3.bold())
+                                    .foregroundStyle(TVTheme.accent)
+                                    .padding(.top, 6)
+                                ForEach(hotComments) { comment in
+                                    commentCard(comment)
+                                }
+                            }
+                            if !comments.isEmpty {
+                                Text("最新评论")
+                                    .font(.title3.bold())
+                                    .foregroundStyle(TVTheme.secondaryText)
+                                    .padding(.top, hotComments.isEmpty ? 6 : 22)
+                                ForEach(comments) { comment in
+                                    commentCard(comment)
+                                }
+                            }
+                            if hasMore {
+                                HStack {
+                                    Spacer()
+                                    Button {
+                                        Task { await loadMore() }
+                                    } label: {
+                                        if isLoadingMore {
+                                            HStack(spacing: 10) {
+                                                ProgressView()
+                                                Text("载入中")
+                                            }
+                                        } else {
+                                            Label("载入更多评论", systemImage: "chevron.down")
+                                        }
+                                    }
+                                    .buttonStyle(TVPillButtonStyle())
+                                    .disabled(isLoadingMore)
+                                    Spacer()
+                                }
+                                .padding(.vertical, 16)
+                            }
+                        }
+                        .padding(.horizontal, TVTheme.horizontalPadding)
+                        .padding(.bottom, 70)
+                    }
+                }
+            }
+        }
+        .background(TVBackground(tint: TVTheme.magenta))
+        .task(id: track.id) { await loadInitial() }
+        .onExitCommand { dismiss() }
+    }
+
+    private func commentCard(_ comment: SongComment) -> some View {
+        Button {
+            Task { await toggleLike(comment) }
+        } label: {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 14) {
+                    ArtworkView(url: comment.user.avatarArtworkURL, cornerRadius: 24, symbol: "person.fill")
+                        .frame(width: 48, height: 48)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(comment.user.nickname)
+                            .font(.headline)
+                            .lineLimit(1)
+                        if let timeLabel = commentTimeLabel(comment) {
+                            Text(timeLabel)
+                                .font(.caption)
+                                .opacity(0.58)
+                        }
+                    }
+                    Spacer()
+                    HStack(spacing: 6) {
+                        Image(systemName: comment.liked ? "hand.thumbsup.fill" : "hand.thumbsup")
+                            .foregroundStyle(comment.liked ? TVTheme.accent : .primary)
+                        Text(DisplayFormatter.playCount(comment.likedCount))
+                            .monospacedDigit()
+                    }
+                    .font(.callout.weight(.semibold))
+                    .opacity(comment.liked ? 1 : 0.72)
+                }
+
+                Text(comment.content)
+                    .font(.system(size: 27, weight: .regular, design: .rounded))
+                    .lineSpacing(6)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                if let replied = comment.replied, let repliedContent = replied.content {
+                    Text("回复 @\(replied.user?.nickname ?? "网友")：\(repliedContent)")
+                        .font(.callout)
+                        .opacity(0.62)
+                        .lineLimit(3)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+            }
+            .padding(22)
+        }
+        .buttonStyle(TVCardButtonStyle(cornerRadius: 22, contentPadding: 0, focusedScale: 1.014))
+        .disabled(pendingLikeIDs.contains(comment.id))
+    }
+
+    private func commentTimeLabel(_ comment: SongComment) -> String? {
+        if let timeStr = comment.timeStr, !timeStr.isEmpty { return timeStr }
+        return DisplayFormatter.relativePlayTime(comment.time)
+    }
+
+    @MainActor
+    private func loadInitial() async {
+        isLoading = true
+        errorMessage = nil
+        do {
+            let page = try await NeteaseAPI.songComments(songID: track.id, limit: 20, offset: 0)
+            guard !Task.isCancelled else { return }
+            hotComments = page.hotComments
+            comments = deduplicated(page.comments)
+            total = page.total
+            hasMore = page.more
+        } catch is CancellationError {
+            return
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+        isLoading = false
+    }
+
+    @MainActor
+    private func loadMore() async {
+        guard !isLoadingMore, hasMore else { return }
+        isLoadingMore = true
+        defer { isLoadingMore = false }
+        do {
+            let page = try await NeteaseAPI.songComments(
+                songID: track.id,
+                limit: 20,
+                offset: comments.count
+            )
+            guard !Task.isCancelled else { return }
+            comments = deduplicated(comments + page.comments)
+            if page.total > 0 { total = page.total }
+            hasMore = page.more && !page.comments.isEmpty
+        } catch is CancellationError {
+            return
+        } catch {
+            ToastCenter.shared.show(error.localizedDescription)
+        }
+    }
+
+    @MainActor
+    private func toggleLike(_ comment: SongComment) async {
+        guard account.isLoggedIn else {
+            ToastCenter.shared.show("登录后即可给评论点赞")
+            return
+        }
+        guard pendingLikeIDs.insert(comment.id).inserted else { return }
+        defer { pendingLikeIDs.remove(comment.id) }
+        let shouldLike = !comment.liked
+        applyLikeChange(commentID: comment.id, liked: shouldLike)
+        do {
+            try await NeteaseAPI.likeComment(songID: track.id, commentID: comment.id, like: shouldLike)
+        } catch {
+            applyLikeChange(commentID: comment.id, liked: !shouldLike)
+            ToastCenter.shared.show(error.localizedDescription)
+        }
+    }
+
+    private func applyLikeChange(commentID: Int, liked: Bool) {
+        let delta = liked ? 1 : -1
+        for index in hotComments.indices where hotComments[index].id == commentID {
+            hotComments[index].liked = liked
+            hotComments[index].likedCount = max(0, hotComments[index].likedCount + delta)
+        }
+        for index in comments.indices where comments[index].id == commentID {
+            comments[index].liked = liked
+            comments[index].likedCount = max(0, comments[index].likedCount + delta)
+        }
+    }
+
+    private func deduplicated(_ items: [SongComment]) -> [SongComment] {
+        var seen = Set<Int>()
+        return items.filter { seen.insert($0.id).inserted }
+    }
+}

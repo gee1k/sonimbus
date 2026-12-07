@@ -1,7 +1,6 @@
 import SwiftUI
 
 struct LibraryView: View {
-    @Environment(\.rootTabActivationGeneration) private var rootTabActivationGeneration
     @Environment(AccountStore.self) private var account
     @State private var showLogin = false
     @State private var showAccounts = false
@@ -154,25 +153,7 @@ struct LibraryView: View {
                 .id(RootContentAnchor.top)
             }
             .background(TVBackground(tint: .indigo))
-            .onChange(of: rootTabActivationGeneration) { _, generation in
-                Task { await resetRootPresentation(for: generation, using: proxy) }
-            }
-        }
-    }
-
-    @MainActor
-    private func resetRootPresentation(
-        for generation: Int,
-        using proxy: ScrollViewProxy
-    ) async {
-        guard generation > 0 else { return }
-        await Task.yield()
-        guard !Task.isCancelled,
-              generation == rootTabActivationGeneration else { return }
-        var transaction = Transaction()
-        transaction.disablesAnimations = true
-        withTransaction(transaction) {
-            proxy.scrollTo(RootContentAnchor.top, anchor: .top)
+            .resetScrollOnRootTabActivation(using: proxy)
         }
     }
 
@@ -352,6 +333,7 @@ private struct CreatePlaylistView: View {
                 HStack(spacing: 20) {
                     Button("取消") { dismiss() }
                         .buttonStyle(TVPillButtonStyle())
+                        .disabled(isCreating)
                     Button {
                         Task {
                             isCreating = true
@@ -375,7 +357,9 @@ private struct CreatePlaylistView: View {
                 }
             }
         }
-        .onExitCommand { dismiss() }
+        .onExitCommand {
+            if !isCreating { dismiss() }
+        }
     }
 }
 
@@ -414,6 +398,7 @@ struct RecentPlaysView: View {
     }
 
     @Environment(\.openNowPlaying) private var openNowPlaying
+    @Environment(\.playbackFocusRestorationRequest) private var restorationRequest
     @Environment(AccountStore.self) private var account
     @Environment(PlayerService.self) private var player
     @Environment(ContentStore.self) private var contentStore
@@ -462,7 +447,7 @@ struct RecentPlaysView: View {
                 .frame(width: 600)
                 .focused($focusedHeaderAction, equals: .range)
                 .prefersDefaultFocus(
-                    !isLoading && visibleRecords.isEmpty,
+                    !isLoading && visibleRecords.isEmpty && restorationRequest == nil,
                     in: focusScope
                 )
                 Button {
@@ -514,15 +499,20 @@ struct RecentPlaysView: View {
                 symbol: "clock"
             )
         } else {
+            let displayedRecords = visibleRecords
+            let songs = displayedRecords.map(\.song)
+            let entries = TrackListEntry.entries(for: songs)
             ScrollView {
                 LazyVStack(spacing: 9) {
-                    ForEach(Array(visibleRecords.enumerated()), id: \.element.song.id) { index, record in
+                    ForEach(entries) { entry in
                         TrackRow(
-                            track: record.song,
-                            index: index,
-                            tracks: visibleRecords.map(\.song),
+                            track: entry.track,
+                            index: entry.index,
+                            tracks: songs,
                             source: .recent,
-                            originSurface: .recentHistory
+                            originSurface: .recentHistory,
+                            occurrence: entry.occurrence,
+                            trailingAccessoryText: accessoryText(for: displayedRecords[entry.index])
                         )
                     }
                 }
@@ -530,6 +520,13 @@ struct RecentPlaysView: View {
                 .padding(.bottom, 80)
             }
         }
+    }
+
+    private func accessoryText(for record: PlayRecordItem) -> String? {
+        if weekOnly == nil {
+            return DisplayFormatter.relativePlayTime(record.playTime)
+        }
+        return record.playCount > 0 ? "\(record.playCount) 次" : nil
     }
 
     @MainActor
@@ -574,6 +571,7 @@ struct CloudMusicView: View {
     }
 
     @Environment(\.openNowPlaying) private var openNowPlaying
+    @Environment(\.playbackFocusRestorationRequest) private var restorationRequest
     @Environment(AccountStore.self) private var account
     @Environment(PlayerService.self) private var player
     @Environment(ContentStore.self) private var contentStore
@@ -583,6 +581,9 @@ struct CloudMusicView: View {
     @State private var errorMessage: String?
     @State private var loadGeneration = 0
     @State private var showUpload = false
+    @State private var showSearch = false
+    @State private var pendingSearchTrack: Track?
+    @State private var pageIndex = 0
     @State private var matchingItem: CloudSongItem?
     @State private var itemPendingDeletion: CloudSongItem?
     @State private var isDeleting = false
@@ -593,16 +594,25 @@ struct CloudMusicView: View {
         contentKey.flatMap { contentStore.cloudMusic.value(for: $0) }
     }
 
-    private var items: [CloudSongItem] { response?.data ?? [] }
-    private var tracks: [Track] { items.compactMap(\.playableTrack) }
+    private var entries: [(item: CloudSongItem, track: Track)] {
+        (response?.data ?? []).compactMap { item in
+            guard let track = item.playableTrack else { return nil }
+            return (item, track)
+        }
+    }
+    private var tracks: [Track] { entries.map(\.track) }
 
     var body: some View {
+        let alignedEntries = entries
+        let allTracks = alignedEntries.map(\.track)
+        let page = TrackListPage(itemCount: alignedEntries.count, index: pageIndex)
+
         VStack(spacing: 26) {
             HStack(spacing: 24) {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("音乐云盘")
                         .font(.system(size: 48, weight: .bold, design: .rounded))
-                    Text(storageDescription)
+                    Text(storageDescription(count: alignedEntries.count))
                         .font(.headline)
                         .foregroundStyle(TVTheme.secondaryText)
                 }
@@ -614,30 +624,66 @@ struct CloudMusicView: View {
                 }
                 .buttonStyle(TVPillButtonStyle())
                 .focused($focusedHeaderAction, equals: .upload)
-                .prefersDefaultFocus(true, in: focusScope)
+                .prefersDefaultFocus(restorationRequest == nil, in: focusScope)
+                if !allTracks.isEmpty {
+                    Button {
+                        showSearch = true
+                    } label: {
+                        Label("搜索云盘", systemImage: "magnifyingglass")
+                    }
+                    .buttonStyle(TVPillButtonStyle())
+                }
+                if page.count > 1 {
+                    Menu("第 \(page.index + 1) / \(page.count) 页") {
+                        ForEach(0..<page.count, id: \.self) { index in
+                            let target = TrackListPage(itemCount: alignedEntries.count, index: index)
+                            Button("第 \(index + 1) 页 · \(target.range.lowerBound + 1)–\(target.range.upperBound) 首") {
+                                pageIndex = index
+                            }
+                        }
+                    }
+                    .buttonStyle(TVPillButtonStyle())
+                }
                 Button {
-                    player.play(tracks, source: .cloud)
+                    player.play(allTracks, source: .cloud)
                     openNowPlaying?(.action(.cloud, .play))
                 } label: {
                     Label("播放全部", systemImage: "play.fill")
                 }
                 .buttonStyle(TVPillButtonStyle(prominent: true))
                 .playbackOriginFocus(.action(.cloud, .play))
-                .disabled(tracks.isEmpty)
+                .disabled(allTracks.isEmpty)
 
             }
             .padding(.horizontal, TVTheme.horizontalPadding)
             .padding(.top, 38)
             .focusSection()
 
-            content
+            content(entries: alignedEntries, allTracks: allTracks, page: page)
         }
         .background(TVBackground(tint: TVTheme.magenta))
         .tvInitialFocus($focusedHeaderAction, target: .upload, in: focusScope)
-        .task { await load() }
+        .task(id: contentKey) { await load() }
         .fullScreenCover(isPresented: $showUpload) {
             CloudUploadView {
                 Task { await load(forceRefresh: true) }
+            }
+        }
+        .fullScreenCover(isPresented: $showSearch, onDismiss: {
+            handlePendingSearchTrack(in: allTracks)
+        }) {
+            let fileNames = Dictionary(
+                alignedEntries.compactMap { entry in
+                    entry.item.fileName.map { (entry.track.id, $0) }
+                },
+                uniquingKeysWith: { first, _ in first }
+            )
+            TrackCollectionSearchView(
+                title: "音乐云盘",
+                tracks: allTracks,
+                extraSearchTextByID: fileNames
+            ) { selectedTrack in
+                pendingSearchTrack = selectedTrack
             }
         }
         .fullScreenCover(item: $matchingItem) { item in
@@ -664,50 +710,85 @@ struct CloudMusicView: View {
         .playbackOriginFocusScope(surfaces: [.cloud])
     }
 
-    private var storageDescription: String {
+    private func storageDescription(count: Int) -> String {
         guard let size = response?.size, let maxSize = response?.maxSize, maxSize > 0 else {
-            return "播放你上传到网易云音乐的歌曲"
+            return count > 0 ? "共 \(count) 首歌曲" : "播放你上传到网易云音乐的歌曲"
         }
         let used = String(format: "%.1f", Double(size) / 1_073_741_824)
         let total = String(format: "%.0f", Double(maxSize) / 1_073_741_824)
-        return "已使用 \(used) GB / \(total) GB"
+        return count > 0
+            ? "共 \(count) 首 · 已使用 \(used) GB / \(total) GB"
+            : "已使用 \(used) GB / \(total) GB"
     }
 
     @ViewBuilder
-    private var content: some View {
+    private func content(
+        entries: [(item: CloudSongItem, track: Track)],
+        allTracks: [Track],
+        page: TrackListPage
+    ) -> some View {
         if isLoading && response == nil {
             LoadStateView(title: "正在同步音乐云盘")
         } else if let errorMessage, response == nil {
             LoadStateView(title: "无法载入音乐云盘", message: errorMessage) {
                 Task { await load() }
             }
-        } else if tracks.isEmpty {
+        } else if entries.isEmpty {
             EmptyStateView(
                 title: "云盘还没有歌曲",
                 message: "在网易云音乐客户端上传的音乐会出现在这里。",
                 symbol: "icloud"
             )
         } else {
+            let trackEntries = TrackListEntry.entries(for: allTracks)
             ScrollView {
                 LazyVStack(spacing: 9) {
-                    ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                        if let track = item.playableTrack {
-                            TrackRow(
-                                track: track,
-                                index: index,
-                                tracks: tracks,
-                                source: .cloud,
-                                originSurface: .cloud,
-                                cloudMatchAction: { matchingItem = item },
-                                cloudDeleteAction: { itemPendingDeletion = item }
-                            )
+                    ForEach(trackEntries[page.range]) { entry in
+                        let cloudItem = entries[entry.index].item
+                        TrackRow(
+                            track: entry.track,
+                            index: entry.index,
+                            tracks: allTracks,
+                            source: .cloud,
+                            originSurface: .cloud,
+                            occurrence: entry.occurrence,
+                            cloudMatchAction: { matchingItem = cloudItem },
+                            cloudDeleteAction: { itemPendingDeletion = cloudItem }
+                        )
+                    }
+                    if page.count > 1 {
+                        HStack(spacing: 24) {
+                            Button("上一页") { pageIndex = page.index - 1 }
+                                .disabled(page.index == 0)
+                            Text("\(page.range.lowerBound + 1)–\(page.range.upperBound) / \(entries.count) 首")
+                                .foregroundStyle(TVTheme.secondaryText)
+                            Button("下一页") { pageIndex = page.index + 1 }
+                                .disabled(page.index + 1 == page.count)
                         }
+                        .buttonStyle(TVPillButtonStyle())
+                        .padding(.vertical, 24)
                     }
                 }
                 .padding(.horizontal, TVTheme.horizontalPadding)
                 .padding(.bottom, 80)
             }
+            .id(page.index)
         }
+    }
+
+    private func handlePendingSearchTrack(in allTracks: [Track]) {
+        guard let selectedTrack = pendingSearchTrack else { return }
+        pendingSearchTrack = nil
+        let occurrences = TrackOccurrenceCounter.occurrences(for: allTracks)
+        let origin: PlaybackOriginFocus
+        if let index = allTracks.firstIndex(where: { $0.id == selectedTrack.id }) {
+            pageIndex = index / TrackListPage.size
+            origin = .track(.cloud, trackID: selectedTrack.id, occurrence: occurrences[index])
+        } else {
+            origin = .action(.cloud, .play)
+        }
+        player.play(allTracks, source: .cloud, startingAt: selectedTrack)
+        openNowPlaying?(origin)
     }
 
     @MainActor
@@ -729,11 +810,11 @@ struct CloudMusicView: View {
         do {
             if forceRefresh {
                 _ = try await contentStore.cloudMusic.refresh(for: contentKey) { _ in
-                    try await NeteaseAPI.cloudSongs()
+                    try await NeteaseAPI.allCloudSongs()
                 }
             } else {
                 _ = try await contentStore.cloudMusic.load(for: contentKey) { _ in
-                    try await NeteaseAPI.cloudSongs()
+                    try await NeteaseAPI.allCloudSongs()
                 }
             }
             guard generation == loadGeneration, !Task.isCancelled else { return }

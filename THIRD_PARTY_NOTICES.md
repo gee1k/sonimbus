@@ -4,7 +4,7 @@
 
 - Project: `missuo/kumone`
 - Source: https://github.com/missuo/kumone
-- Referenced revision: `a8db2a42a4b2683b63c13921b1f42cc8d8d1d992`
+- Referenced revision: `2e10324a093362c134df693d46f5196bc2b5f60d`
 - License: GNU Lesser General Public License v3.0 only
 
 The NetEase `weapi`/`eapi` request flow, endpoint mapping, tolerant response models, LRC parsing behavior, and alternate-source provider strategy in this repository are adapted from and informed by Kumone. The alternate-source implementation in this repository was independently written for Swift and does not copy Kumone source code. The tvOS application architecture, television UI, focus interactions, and packaging workflow are original to this repository.
@@ -15,7 +15,7 @@ The applicable license text is included at `Licenses/Kumone-LGPL-3.0.txt`.
 
 - Project: `UnblockNeteaseMusic/server`
 - Source: https://github.com/UnblockNeteaseMusic/server
-- Referenced revision: `1d64281c0fae81a4e3cf21f176706b0baa3a606d`
+- Referenced revision: `911aa6886a0105ad02aa028c612b308460372668`
 - License: GNU Lesser General Public License v3.0 only
 
 The Bodian provider request sequence, signing inputs, and compatibility behavior are adapted from and informed by this project. The provider integration, stream-duration validation, and tvOS playback flow in this repository were implemented independently in Swift.
@@ -26,7 +26,7 @@ The applicable license text is included at `Licenses/Kumone-LGPL-3.0.txt`.
 
 - Project: `NeteaseCloudMusicApiEnhanced/api-enhanced`
 - Source: https://github.com/NeteaseCloudMusicApiEnhanced/api-enhanced
-- Referenced revision: `d55d92cd0031d7c7746b7068faecd7ade1d354ac`
+- Referenced revision: `36b89371d093e687a8dd6c7181368b080181ecce`
 - License: MIT License
 
 The cloud upload, delete and match request sequence, playlist metadata update endpoints, and related response compatibility behavior are informed by this project. The protocol calls and tvOS interface in this repository were implemented independently in Swift.
@@ -104,3 +104,57 @@ account's recent list, relaunched the app, and verified that song was first in a
 fresh server-backed recent list. This verifies recent-play reporting as well as
 reading. FM trash/not-interested was not submitted because it changes recommendation
 preferences. The tests retain the signed-in session and do not export credentials.
+
+## Upstream review — 2026-12-06
+
+Reviewed Kumone through v0.3.38 / `2e10324a`, UnblockNeteaseMusic/server through
+v0.29.0 / `911aa688`, and NeteaseCloudMusicApiEnhanced through v5.0.0 / `36b89371`.
+These remain source references for native Swift adaptations, not linked packages.
+
+Adopted from upstream compatibility, bug-fix, and product work:
+
+- Restored-session lyrics generation capture before spawning the async load task
+  (`7c501f49`, `#223`) and uniform immediate teardown of outgoing `AVPlayerItem`
+  and observers on track/FM transitions (`73928781`, `#231`).
+- Actionable playback error reporting surfacing transport errors and NetEase
+  per-track refusal status codes (`SongURLData.code`, `#209`), plus `immerseType: c51`
+  for `sky` requests.
+- `PlaybackCDNPolicy` alignment with `CDNHost`: case-insensitive host keys,
+  `answeredAt` reachability preference when both twins have recent failures, and
+  `NSURLErrorServerCertificateUntrusted` classification.
+- `LyricsParser` mutual nearest-neighbor translation/romaji pairing within 1.5s
+  (tolerating YRC/LRC timing offsets without cross-line theft) and precompiled
+  static regular expressions.
+- Detached client logout (`absorbResponseCookies: false`), plain web API artist
+  subscription to avoid `-460` risk-control refusals, full Cloud Disk pagination
+  beyond 1,000 tracks (`#186`), account recent-play `playTime` display (`#198`),
+  Daily Recommendations "Not interested" replacement & music blacklist (`#195`),
+  song comments viewer with hot/latest pagination and comment likes (`#113`),
+  in-playlist and in-cloud track search (`#185`, `#186`), and isolated Cookie
+  login fallback (`#176`).
+- `UnblockNeteaseMusic/server` `provider/find.js` cover/翻自 title suffix cleanup
+  plus version-conflict filtering and a 10-second `AVURLAsset` duration-probe
+  timeout in `UnblockService`.
+
+Node/pkg/CI/certificate changes in `UnblockNeteaseMusic/server` and
+`api-enhanced`, as well as macOS/iOS-specific desktop lyrics, CarPlay, offline
+downloads, AutoMix, EQ, and comment image sharing in Kumone, remain out of scope
+for this tvOS client.
+
+Validation (2026-12-06): `NETEASE_API_SMOKE=1 swift test` passed all 74 tests
+(including public recommendations, search, lyrics v1, desktop song details,
+playback URLs, MVs, and song comments, plus deterministic tests for mutual
+nearest-neighbor lyric alignment, CDN reachability preference, Cookie header
+validation, `UnblockService` cover-suffix/version matching, `ContentCache`
+refresh superseding in-flight loads, and relative play time formatting). Both
+tvOS Simulator Debug and `generic/platform=tvOS` Release builds succeeded with
+zero Swift compiler warnings. All 18 non-opt-in `NavigationRegressionUITests`
+passed on Apple TV 4K (3rd generation), tvOS 27.0 (including deep nested
+same-album + queue-switch unwind, tab-bar Now Playing through album return,
+Now Playing comments modal return, and in-playlist search focus restoration),
+and the live-network playback acceptance test (`testLivePlaybackAdvancesPausesAndReturnsToHome`)
+also passed (progress advances, holds while paused, resumes, and restores exact
+source-card focus on return). Authenticated mutations
+(Cookie sign-in, Daily Rec dislike, music blacklist, comment likes, artist
+follow, and Cloud Disk multi-page sync) remain unverified without a signed-in
+account in this run.

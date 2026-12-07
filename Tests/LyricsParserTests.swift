@@ -140,3 +140,18 @@ func fallsBackFromUnusableVerbatimLyrics() throws {
     response.ytlrc = .init(lyric: "[00:03.00]Unrelated line")
     #expect(LyricsParser.parse(response).lines.first?.translation == "First line")
 }
+
+@Test("翻译与原文采用双向最近邻匹配，允许 YRC 时间偏移且不误挂相邻行")
+func mutualNearestNeighborMergeHandlesDriftAndMissingLines() throws {
+    let data = Data(#"{"yrc":{"lyric":"[1000,2000](1000,1000,0)第一句\n[2200,2000](2200,1000,0)第二句"},"ytlrc":{"lyric":"[00:01.80]Second line only"}}"#.utf8)
+    let response = try JSONDecoder().decode(LyricResponse.self, from: data)
+    let parsed = LyricsParser.parse(response)
+    // 1.80s is closer to 2.20s (0.40s) than to 1.00s (0.80s), so only line 2 gets it.
+    #expect(parsed.lines.count == 2)
+    #expect(parsed.lines[0].translation == nil)
+    #expect(parsed.lines[1].translation == "Second line only")
+
+    let driftedData = Data(#"{"yrc":{"lyric":"[1000,2000](1000,1000,0)第一句"},"ytlrc":{"lyric":"[00:01.85]Drifted translation"}}"#.utf8)
+    let drifted = LyricsParser.parse(try JSONDecoder().decode(LyricResponse.self, from: driftedData))
+    #expect(drifted.lines.first?.translation == "Drifted translation")
+}

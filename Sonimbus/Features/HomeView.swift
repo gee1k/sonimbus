@@ -2,7 +2,6 @@ import SwiftUI
 
 struct HomeView: View {
     @Environment(\.openNowPlaying) private var openNowPlaying
-    @Environment(\.rootTabActivationGeneration) private var rootTabActivationGeneration
     @Environment(AccountStore.self) private var account
     @Environment(PlayerService.self) private var player
 
@@ -14,44 +13,41 @@ struct HomeView: View {
     @State private var loadGeneration = 0
 
     var body: some View {
+        let recentTracks = visibleRecentTracks
+        let recentEntries = Array(TrackListEntry.entries(for: recentTracks).prefix(12))
+        let recommendedSongs = visibleNewSongs
+        let recommendedEntries = TrackListEntry.entries(for: recommendedSongs)
+
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: TVTheme.sectionSpacing) {
                 header
                 hero
 
-                if !visibleRecentTracks.isEmpty {
+                if !recentEntries.isEmpty {
                     HorizontalShelf(title: "最近播放", subtitle: "继续你刚才的音乐") {
-                        ForEach(Array(visibleRecentTracks.prefix(12).enumerated()), id: \.element.id) { position, track in
+                        ForEach(recentEntries) { entry in
                             TrackCard(
-                                track: track,
-                                tracks: visibleRecentTracks,
+                                track: entry.track,
+                                tracks: recentTracks,
                                 source: .recent,
                                 originSurface: .homeRecent,
-                                occurrence: occurrence(
-                                    of: track.id,
-                                    before: position,
-                                    in: visibleRecentTracks
-                                )
+                                occurrence: entry.occurrence
                             )
                         }
                     }
                     .id(PlaybackOriginSurface.homeRecent)
                 }
 
-                if !visibleNewSongs.isEmpty {
+                if !recommendedEntries.isEmpty {
                     HorizontalShelf(title: "为你推荐的新歌", subtitle: "根据你的口味持续更新") {
-                        ForEach(Array(visibleNewSongs.enumerated()), id: \.element.id) { position, track in
+                        ForEach(recommendedEntries) { entry in
                             TrackCard(
-                                track: track,
-                                tracks: visibleNewSongs,
+                                track: entry.track,
+                                tracks: recommendedSongs,
                                 source: .newSongs,
                                 originSurface: .homeNewSongs,
-                                occurrence: occurrence(
-                                    of: track.id,
-                                    before: position,
-                                    in: visibleNewSongs
-                                )
+                                occurrence: entry.occurrence
                             )
                         }
                     }
@@ -84,9 +80,7 @@ struct HomeView: View {
                 .id(RootContentAnchor.top)
             }
             .background(TVBackground(tint: .purple))
-            .onChange(of: rootTabActivationGeneration) { _, generation in
-                Task { await resetRootPresentation(for: generation, using: proxy) }
-            }
+            .resetScrollOnRootTabActivation(using: proxy)
         }
         .fullScreenCover(isPresented: $showLogin) { LoginView() }
         .task(id: account.profile?.userId) { await load() }
@@ -101,28 +95,6 @@ struct HomeView: View {
 
     private var visibleNewSongs: [Track] {
         player.visibleTracks(newSongs)
-    }
-
-    private func occurrence(of trackID: Int, before position: Int, in tracks: [Track]) -> Int {
-        tracks.prefix(position).reduce(into: 0) { count, candidate in
-            if candidate.id == trackID { count += 1 }
-        }
-    }
-
-    @MainActor
-    private func resetRootPresentation(
-        for generation: Int,
-        using proxy: ScrollViewProxy
-    ) async {
-        guard generation > 0 else { return }
-        await Task.yield()
-        guard !Task.isCancelled,
-              generation == rootTabActivationGeneration else { return }
-        var transaction = Transaction()
-        transaction.disablesAnimations = true
-        withTransaction(transaction) {
-            proxy.scrollTo(RootContentAnchor.top, anchor: .top)
-        }
     }
 
     private var header: some View {

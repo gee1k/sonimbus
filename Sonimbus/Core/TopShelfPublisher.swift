@@ -1,10 +1,19 @@
+import Foundation
 import TVServices
 
 @MainActor
 enum TopShelfPublisher {
+    private static let ioQueue = DispatchQueue(label: "com.svend.sonimbus.top-shelf", qos: .utility)
+
     static func clear() {
         guard !NeteaseClient.usesUITestFixture else { return }
-        if TopShelfSnapshotStore.write(nil) { TVTopShelfContentProvider.topShelfContentDidChange() }
+        ioQueue.async {
+            if TopShelfSnapshotStore.write(nil) {
+                Task { @MainActor in
+                    TVTopShelfContentProvider.topShelfContentDidChange()
+                }
+            }
+        }
     }
 
     static func update(account: AccountStore, player: PlayerService) {
@@ -23,7 +32,13 @@ enum TopShelfPublisher {
                 .init(id: $0.id, title: $0.isLikedSongsList ? "我喜欢的音乐" : $0.name, imageURL: $0.artworkURL)
             }
         )
-        guard TopShelfSnapshotStore.read() != snapshot else { return }
-        if TopShelfSnapshotStore.write(snapshot) { TVTopShelfContentProvider.topShelfContentDidChange() }
+        ioQueue.async {
+            guard TopShelfSnapshotStore.read() != snapshot else { return }
+            if TopShelfSnapshotStore.write(snapshot) {
+                Task { @MainActor in
+                    TVTopShelfContentProvider.topShelfContentDidChange()
+                }
+            }
+        }
     }
 }

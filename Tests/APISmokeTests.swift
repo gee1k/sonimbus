@@ -38,6 +38,10 @@ func liveAPISmokeTest() async throws {
     let urls = try await NeteaseAPI.songURLs(ids: [track.id], level: "standard")
     #expect(urls.first?.id == track.id)
 
+    print("Public API smoke: song comments")
+    let comments = try await NeteaseAPI.songComments(songID: 186016, limit: 5)
+    #expect(comments.total > 0 || !comments.hotComments.isEmpty || !comments.comments.isEmpty)
+
     print("Public API smoke: albums")
     let albums = try await NeteaseAPI.newAlbums(limit: 1)
     let album = try #require(albums.first)

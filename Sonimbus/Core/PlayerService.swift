@@ -74,7 +74,10 @@ final class PlayerService {
     }
     private(set) var isLoadingIntelligence = false
     private(set) var duration: TimeInterval = 0
-    private(set) var lyrics: ParsedLyrics?
+    private(set) var lyrics: ParsedLyrics? {
+        didSet { updateActiveLyricIndex() }
+    }
+    private(set) var activeLyricIndex: Int?
     private(set) var isLoadingLyrics = false
     private(set) var lyricsErrorMessage: String?
     private(set) var servedQuality: String?
@@ -85,10 +88,10 @@ final class PlayerService {
     private(set) var preferredQuality: AudioQuality = .lossless
     private(set) var showsTranslatedLyrics = true
     private(set) var enablesAlternativeSources = true
-    var progress: TimeInterval = 0
-    var isScrubbing = false
+    var progress: TimeInterval = 0 {
+        didSet { updateActiveLyricIndex() }
+    }
 
-    var activeLyricIndex: Int? { lyrics?.activeIndex(at: progress) }
     var canGoPrevious: Bool { currentTrack != nil && source != .personalFM }
     var canGoNext: Bool {
         guard currentTrack != nil else { return false }
@@ -143,8 +146,28 @@ final class PlayerService {
     private var attemptedOfficialRecovery = false
     private var cdnPolicy = PlaybackCDNPolicy()
     private var pendingPlaybackSeek: TimeInterval?
+    private var nowPlayingArtworkTrackID: Int?
+    private var nowPlayingArtworkTask: Task<Void, Never>?
+    private let persistenceQueue = DispatchQueue(label: "com.svend.sonimbus.player-state", qos: .utility)
 
     private var activeQueue: [Track] { shuffleEnabled ? shuffledQueue : queue }
+
+    private func updateActiveLyricIndex() {
+        let next = lyrics?.activeIndex(at: progress)
+        if activeLyricIndex != next {
+            activeLyricIndex = next
+        }
+    }
+
+    private func clearCurrentPlayerItem() {
+        itemStatusObservation = nil
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+            self.endObserver = nil
+        }
+        engine.pause()
+        engine.replaceCurrentItem(with: nil)
+    }
 
     private func updateIdleTimer() {
         let shouldDisableTimer = PlaybackIdlePolicy.shouldDisableTimer(
@@ -177,7 +200,7 @@ final class PlayerService {
             queue: .main
         ) { [weak self] time in
             Task { @MainActor in
-                guard let self, !self.isScrubbing, time.seconds.isFinite else { return }
+                guard let self, time.seconds.isFinite else { return }
                 guard self.engine.currentItem?.status == .readyToPlay, self.pendingPlaybackSeek == nil else { return }
                 self.progress = max(0, time.seconds)
                 if self.engine.timeControlStatus == .playing { self.consecutiveFailures = 0 }
@@ -200,6 +223,7 @@ final class PlayerService {
                 guard let self else { return }
                 self.isBuffering = self.isResolvingURL
                     || player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+                self.updateNowPlayingProgress()
             }
         }
 
@@ -343,13 +367,10 @@ final class PlayerService {
         playRequestGeneration += 1
         fmPrefetchTask?.cancel()
         fmPrefetchTask = nil
-        itemStatusObservation = nil
-        engine.pause()
-        engine.replaceCurrentItem(with: nil)
-        if let endObserver {
-            NotificationCenter.default.removeObserver(endObserver)
-            self.endObserver = nil
-        }
+        nowPlayingArtworkTask?.cancel()
+        nowPlayingArtworkTask = nil
+        nowPlayingArtworkTrackID = nil
+        clearCurrentPlayerItem()
         queue = []
         shuffledQueue = []
         fmUpcoming = []
@@ -385,6 +406,7 @@ final class PlayerService {
         intelligenceTask?.cancel()
         isLoadingIntelligence = false
         intelligenceReturnState = nil
+        scrobbleIfNeeded(completed: false)
         ToastCenter.shared.show("正在为你挑选私人 FM…")
         consecutiveFailures = 0
         resolveGeneration += 1
@@ -393,11 +415,9 @@ final class PlayerService {
         playRequestGeneration += 1
         fmPrefetchTask?.cancel()
         fmPrefetchTask = nil
-        itemStatusObservation = nil
         let generation = fmGeneration
 
-        engine.pause()
-        engine.replaceCurrentItem(with: nil)
+        clearCurrentPlayerItem()
         source = .personalFM
         queue = []
         shuffledQueue = []
@@ -646,11 +666,16 @@ final class PlayerService {
         if target <= 0 || target < max(duration - 0.5, 0) {
             didReachEnd = false
         }
-        engine.seek(
-            to: CMTime(seconds: target, preferredTimescale: 600),
-            toleranceBefore: .zero,
-            toleranceAfter: .zero
-        )
+        if engine.currentItem?.status == .readyToPlay {
+            pendingPlaybackSeek = nil
+            engine.seek(
+                to: CMTime(seconds: target, preferredTimescale: 600),
+                toleranceBefore: .zero,
+                toleranceAfter: .zero
+            )
+        } else if engine.currentItem != nil {
+            pendingPlaybackSeek = target
+        }
         updateNowPlayingProgress()
         persistState()
     }
@@ -742,7 +767,7 @@ final class PlayerService {
 
     func saveState() {
         scrobbleIfNeeded(completed: false)
-        persistState()
+        persistState(synchronous: true)
     }
 
     private func start(_ track: Track, at position: TimeInterval = 0) {
@@ -756,9 +781,7 @@ final class PlayerService {
             isLoadingPersonalFM = false
         }
         scrobbleIfNeeded(completed: false)
-        itemStatusObservation = nil
-        engine.pause()
-        engine.replaceCurrentItem(with: nil)
+        clearCurrentPlayerItem()
         currentTrack = track
         progress = min(max(0, position), max(track.duration, 0))
         duration = track.duration
@@ -839,14 +862,14 @@ final class PlayerService {
         }
         guard generation == resolveGeneration else { return }
         guard let url else {
-            if !receivedResponse, requestError != nil {
+            if !receivedResponse, let requestError {
                 isPlaying = false
                 isResolvingURL = false
                 isBuffering = false
-                ToastCenter.shared.show("暂时无法连接播放服务，请稍后重试")
+                ToastCenter.shared.show("无法获取播放地址：\(requestError.localizedDescription)")
                 return
             }
-            handleUnavailableTrack(track)
+            handleUnavailableTrack(track, serviceCode: result?.code)
             return
         }
 
@@ -892,17 +915,19 @@ final class PlayerService {
         isPlaying = true
         isResolvingURL = false
         isBuffering = true
+        var didHandleReady = false
         itemStatusObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
             Task { @MainActor in
                 guard let self, generation == self.resolveGeneration,
                       self.engine.currentItem === item else { return }
                 if item.status == .failed {
                     self.handleFailedItem(item, url: playbackURL, track: track, generation: generation)
-                } else if item.status == .readyToPlay {
+                } else if item.status == .readyToPlay, !didHandleReady {
+                    didHandleReady = true
                     self.cdnPolicy.markReachable(playbackURL)
-                    if position > 0 {
+                    if let targetSeek = self.pendingPlaybackSeek, targetSeek > 0 {
                         await self.engine.seek(
-                            to: CMTime(seconds: min(position, self.duration), preferredTimescale: 600),
+                            to: CMTime(seconds: min(targetSeek, self.duration), preferredTimescale: 600),
                             toleranceBefore: .zero, toleranceAfter: .zero
                         )
                     }
@@ -923,9 +948,7 @@ final class PlayerService {
         guard generation == resolveGeneration,
               engine.currentItem === item,
               currentTrack?.id == track.id else { return }
-        itemStatusObservation = nil
-        engine.pause()
-        engine.replaceCurrentItem(with: nil)
+        clearCurrentPlayerItem()
         resolveGeneration += 1
         let retryGeneration = resolveGeneration
         guard isPlaying else {
@@ -1005,7 +1028,7 @@ final class PlayerService {
         )
     }
 
-    private func handleUnavailableTrack(_ track: Track) {
+    private func handleUnavailableTrack(_ track: Track, serviceCode: Int? = nil) {
         isPlaying = false
         isResolvingURL = false
         isBuffering = false
@@ -1015,10 +1038,16 @@ final class PlayerService {
                 || currentIndex + 1 < activeQueue.count
                 || (repeatMode == .all && activeQueue.count > 1)
         )
+        let detail: String
+        if let serviceCode, serviceCode != 200 {
+            detail = "（状态码 \(serviceCode)）"
+        } else {
+            detail = ""
+        }
         ToastCenter.shared.show(
             canTryNext
-                ? "《\(track.name)》暂时无法播放，正在尝试下一首"
-                : "《\(track.name)》暂时无法播放，可能受版权、会员或网络限制"
+                ? "《\(track.name)》暂时无法播放\(detail)，正在尝试下一首"
+                : "《\(track.name)》暂时无法播放\(detail)，可能受版权、会员或网络限制"
         )
         if canTryNext { advanceToNext(userInitiated: false) }
     }
@@ -1061,10 +1090,11 @@ final class PlayerService {
             isPlaying = false
             updateNowPlayingProgress()
         case .ended:
+            let shouldResumePlayback = wasPlayingBeforeInterruption
+            wasPlayingBeforeInterruption = false
             let rawOptions = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
             let options = AVAudioSession.InterruptionOptions(rawValue: rawOptions)
-            guard wasPlayingBeforeInterruption, options.contains(.shouldResume) else { return }
-            wasPlayingBeforeInterruption = false
+            guard shouldResumePlayback, options.contains(.shouldResume) else { return }
             try? AVAudioSession.sharedInstance().setActive(true)
             engine.play()
             isPlaying = true
@@ -1189,11 +1219,21 @@ final class PlayerService {
         updateRemoteCommandAvailability()
     }
 
+    private var effectiveNowPlayingRate: Double {
+        isPlaying && engine.timeControlStatus == .playing ? 1.0 : 0.0
+    }
+
     private func updateNowPlayingMetadata() {
         guard let track = currentTrack else {
+            nowPlayingArtworkTask?.cancel()
+            nowPlayingArtworkTask = nil
+            nowPlayingArtworkTrackID = nil
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
             return
         }
+        let existingArtwork = nowPlayingArtworkTrackID == track.id
+            ? MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPMediaItemPropertyArtwork]
+            : nil
         let queueContext = nowPlayingQueueContext(for: track)
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: track.name,
@@ -1202,7 +1242,7 @@ final class PlayerService {
             MPMediaItemPropertyPersistentID: NSNumber(value: UInt64(max(track.id, 0))),
             MPMediaItemPropertyPlaybackDuration: duration,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: progress,
-            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
+            MPNowPlayingInfoPropertyPlaybackRate: effectiveNowPlayingRate,
             MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
             MPNowPlayingInfoPropertyPlaybackQueueIndex: queueContext.index,
@@ -1210,23 +1250,37 @@ final class PlayerService {
             MPNowPlayingInfoPropertyExternalContentIdentifier: "netease:song:\(track.id)",
             MPNowPlayingInfoPropertyServiceIdentifier: "com.svend.sonimbus",
         ]
+        if let existingArtwork {
+            info[MPMediaItemPropertyArtwork] = existingArtwork
+        }
         if let collectionIdentifier = nowPlayingCollectionIdentifier {
             info[MPNowPlayingInfoCollectionIdentifier] = collectionIdentifier
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         updateRemoteCommandAvailability()
 
+        guard nowPlayingArtworkTrackID != track.id else { return }
+        nowPlayingArtworkTask?.cancel()
+        nowPlayingArtworkTrackID = track.id
         guard let url = track.artworkURL else { return }
-        Task.detached {
-            guard let (data, _) = try? await URLSession.shared.data(from: url),
-                  let image = UIImage(data: data) else { return }
-            let artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
-            await MainActor.run {
-                guard self.currentTrack?.id == track.id else { return }
-                var currentInfo = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? info
-                currentInfo[MPMediaItemPropertyArtwork] = artwork
-                MPNowPlayingInfoCenter.default().nowPlayingInfo = currentInfo
+        let trackID = track.id
+        nowPlayingArtworkTask = Task { [weak self] in
+            let image: UIImage?
+            if let cached = DecodedRemoteImageCache.shared.image(for: url) {
+                image = cached
+            } else if let data = try? await RemoteImageRepository.shared.data(for: url),
+                      !Task.isCancelled {
+                image = await Task.detached(priority: .utility) {
+                    UIImage(data: data)
+                }.value
+            } else {
+                image = nil
             }
+            guard !Task.isCancelled, let self, let image, self.currentTrack?.id == trackID else { return }
+            let artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+            var currentInfo = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? info
+            currentInfo[MPMediaItemPropertyArtwork] = artwork
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = currentInfo
         }
     }
 
@@ -1237,7 +1291,7 @@ final class PlayerService {
         }
         var info = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
         info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = progress
-        info[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? 1.0 : 0.0
+        info[MPNowPlayingInfoPropertyPlaybackRate] = effectiveNowPlayingRate
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
 
@@ -1327,7 +1381,7 @@ final class PlayerService {
         let intelligenceReturnState: IntelligenceReturnState?
     }
 
-    private func persistState() {
+    private func persistState(synchronous: Bool = false) {
         guard !NeteaseClient.usesUITestFixture else { return }
         let persistedQueue: [Track]
         if source == .personalFM {
@@ -1347,8 +1401,16 @@ final class PlayerService {
             reachedEnd: didReachEnd,
             intelligenceReturnState: intelligenceReturnState
         )
-        guard let data = try? JSONEncoder().encode(state) else { return }
-        try? data.write(to: Self.stateFileURL, options: .atomic)
+        let fileURL = Self.stateFileURL
+        let write: @Sendable () -> Void = {
+            guard let data = try? JSONEncoder().encode(state) else { return }
+            try? data.write(to: fileURL, options: .atomic)
+        }
+        if synchronous {
+            persistenceQueue.sync(execute: write)
+        } else {
+            persistenceQueue.async(execute: write)
+        }
     }
 
     private func restoreState() {
@@ -1380,8 +1442,10 @@ final class PlayerService {
         didReachEnd = state.reachedEnd ?? false
         isLoadingLyrics = true
         lyricsErrorMessage = nil
+        lyricsGeneration += 1
+        let restoredLyricsGeneration = lyricsGeneration
         updateNowPlayingMetadata()
-        Task { await loadLyrics(restoredTrack, generation: lyricsGeneration) }
+        Task { await loadLyrics(restoredTrack, generation: restoredLyricsGeneration) }
     }
 
     private func recordRecent(_ track: Track) {
@@ -1441,8 +1505,7 @@ final class PlayerService {
         guard Self.usesUITestFixture, let first = Self.uiTestTracks.first else { return }
         resolveGeneration &+= 1
         lyricsGeneration &+= 1
-        engine.pause()
-        engine.replaceCurrentItem(with: nil)
+        clearCurrentPlayerItem()
         queue = Self.uiTestTracks
         shuffledQueue = []
         recentTracks = Self.uiTestTracks

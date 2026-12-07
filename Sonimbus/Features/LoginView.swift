@@ -13,8 +13,9 @@ struct LoginView: View {
     @State private var key: String?
     @State private var status = "正在生成二维码…"
     @State private var errorMessage: String?
+    @State private var showCookieLogin = false
 
-    private let context = CIContext()
+    private static let qrContext = CIContext()
 
     var body: some View {
         ZStack {
@@ -34,8 +35,16 @@ struct LoginView: View {
                     Label("凭证只保存在这台 Apple TV 上", systemImage: "lock.shield.fill")
                         .font(.headline)
                         .foregroundStyle(.white.opacity(0.78))
-                    Button("稍后登录") { dismiss() }
+                    HStack(spacing: 18) {
+                        Button("稍后登录") { dismiss() }
+                            .buttonStyle(TVPillButtonStyle())
+                        Button {
+                            showCookieLogin = true
+                        } label: {
+                            Label("Cookie 登录", systemImage: "key.fill")
+                        }
                         .buttonStyle(TVPillButtonStyle())
+                    }
                 }
                 .frame(maxWidth: 760, alignment: .leading)
 
@@ -75,6 +84,12 @@ struct LoginView: View {
         .onAppear { startLogin() }
         .onDisappear { loginTask?.cancel(); key = nil }
         .onExitCommand { dismiss() }
+        .fullScreenCover(isPresented: $showCookieLogin) {
+            CookieLoginView {
+                loginTask?.cancel()
+                dismiss()
+            }
+        }
     }
 
     @MainActor
@@ -152,7 +167,94 @@ struct LoginView: View {
         filter.message = Data(value.utf8)
         filter.correctionLevel = "M"
         guard let output = filter.outputImage?.transformed(by: CGAffineTransform(scaleX: 12, y: 12)),
-              let cgImage = context.createCGImage(output, from: output.extent) else { return nil }
+              let cgImage = Self.qrContext.createCGImage(output, from: output.extent) else { return nil }
         return UIImage(cgImage: cgImage)
+    }
+}
+
+private struct CookieLoginView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(AccountStore.self) private var account
+
+    let onLoggedIn: () -> Void
+
+    @State private var cookieInput = ""
+    @State private var isVerifying = false
+    @State private var errorMessage: String?
+
+    var body: some View {
+        ZStack {
+            TVBackground(tint: TVTheme.accent)
+            VStack(spacing: 30) {
+                Image(systemName: "key.horizontal.fill")
+                    .font(.system(size: 76, weight: .semibold))
+                    .foregroundStyle(TVTheme.accent)
+
+                VStack(spacing: 10) {
+                    Text("使用 Cookie 登录")
+                        .font(.system(size: 50, weight: .bold, design: .rounded))
+                    Text("扫码登录不可用时，可通过 iPhone 遥控器键盘粘贴浏览器 Cookie（需包含 MUSIC_U，可选 __csrf）。")
+                        .font(.title3)
+                        .foregroundStyle(TVTheme.secondaryText)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 960)
+                }
+
+                TextField("MUSIC_U=...; __csrf=...", text: $cookieInput)
+                    .font(.title3)
+                    .frame(width: 960)
+
+                if let errorMessage {
+                    Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
+                        .font(.headline)
+                        .foregroundStyle(TVTheme.amber)
+                        .frame(maxWidth: 960, alignment: .leading)
+                }
+
+                HStack(spacing: 20) {
+                    Button("取消") { dismiss() }
+                        .buttonStyle(TVPillButtonStyle())
+                        .disabled(isVerifying)
+                    Button {
+                        Task { await submit() }
+                    } label: {
+                        if isVerifying {
+                            HStack(spacing: 10) {
+                                ProgressView()
+                                Text("正在验证")
+                            }
+                        } else {
+                            Label("验证并登录", systemImage: "checkmark.shield.fill")
+                        }
+                    }
+                    .buttonStyle(TVPillButtonStyle(prominent: true))
+                    .disabled(cookieInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isVerifying)
+                }
+
+                Text("Cookie 会在独立会话中验证通过后才会替换当前账号，仅保存在本机钥匙串。")
+                    .font(.caption)
+                    .foregroundStyle(TVTheme.secondaryText)
+            }
+            .padding(.horizontal, 120)
+        }
+        .onExitCommand {
+            if !isVerifying { dismiss() }
+        }
+    }
+
+    @MainActor
+    private func submit() async {
+        isVerifying = true
+        errorMessage = nil
+        do {
+            try await account.completeCookieLogin(cookieInput)
+            dismiss()
+            onLoggedIn()
+        } catch is CancellationError {
+            return
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+        isVerifying = false
     }
 }

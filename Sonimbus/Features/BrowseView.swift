@@ -23,7 +23,6 @@ struct BrowseView: View {
     private let fallbackCategories = ["全部", "华语", "欧美", "日语", "韩语", "粤语", "电子", "摇滚", "民谣", "说唱", "古典", "爵士"]
 
     @Bindable var session: BrowseSession
-    @Environment(\.rootTabActivationGeneration) private var rootTabActivationGeneration
 
     @State private var isLoading = true
     @State private var errorMessage: String?
@@ -162,31 +161,13 @@ struct BrowseView: View {
                 .id(RootContentAnchor.top)
             }
             .background(TVBackground(tint: .blue))
-            .onChange(of: rootTabActivationGeneration) { _, generation in
-                Task { await resetRootPresentation(for: generation, using: proxy) }
-            }
+            .resetScrollOnRootTabActivation(using: proxy)
         }
         .task(id: "\(category)-\(order)") { await load() }
     }
 
     private var availableCategories: [String] {
         categories.isEmpty ? fallbackCategories : categories
-    }
-
-    @MainActor
-    private func resetRootPresentation(
-        for generation: Int,
-        using proxy: ScrollViewProxy
-    ) async {
-        guard generation > 0 else { return }
-        await Task.yield()
-        guard !Task.isCancelled,
-              generation == rootTabActivationGeneration else { return }
-        var transaction = Transaction()
-        transaction.disablesAnimations = true
-        withTransaction(transaction) {
-            proxy.scrollTo(RootContentAnchor.top, anchor: .top)
-        }
     }
 
     @MainActor

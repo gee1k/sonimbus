@@ -111,6 +111,7 @@ struct SearchView: View {
         switch scope {
         case .songs:
             let tracks = player.visibleTracks(result.songs ?? [])
+            let entries = TrackListEntry.entries(for: tracks)
             if tracks.isEmpty {
                 noResults
             } else {
@@ -121,15 +122,15 @@ struct SearchView: View {
                                let artist = session.songCatalogArtist {
                                 catalogHeader(artist)
                             }
-                            ForEach(Array(tracks.enumerated()), id: \.element.id) { index, track in
+                            ForEach(entries) { entry in
                                 TrackRow(
-                                    track: track,
-                                    index: index,
+                                    track: entry.track,
+                                    index: entry.index,
                                     tracks: tracks,
                                     source: .search,
-                                    originSurface: .searchResults
+                                    originSurface: .searchResults,
+                                    occurrence: entry.occurrence
                                 )
-                                    .id(track.id)
                             }
                             if hasMore(result) { loadMoreButton }
                         }
@@ -140,9 +141,7 @@ struct SearchView: View {
                     .task(id: pendingResultFocusID) {
                         await focusPendingResult(using: proxy)
                     }
-                    .onChange(of: rootTabActivationGeneration) { _, generation in
-                        Task { await resetResultPresentation(for: generation, using: proxy) }
-                    }
+                    .resetScrollOnRootTabActivation(using: proxy)
                 }
             }
         case .playlists:
@@ -212,9 +211,7 @@ struct SearchView: View {
                     .task(id: pendingResultFocusID) {
                         await focusPendingResult(using: proxy)
                     }
-                    .onChange(of: rootTabActivationGeneration) { _, generation in
-                        Task { await resetResultPresentation(for: generation, using: proxy) }
-                    }
+                    .resetScrollOnRootTabActivation(using: proxy)
                 }
             }
         }
@@ -226,22 +223,6 @@ struct SearchView: View {
             message: "换一个关键词或搜索类型试试。",
             symbol: "magnifyingglass"
         )
-    }
-
-    @MainActor
-    private func resetResultPresentation(
-        for generation: Int,
-        using proxy: ScrollViewProxy
-    ) async {
-        guard generation > 0 else { return }
-        await Task.yield()
-        guard !Task.isCancelled,
-              generation == rootTabActivationGeneration else { return }
-        var transaction = Transaction()
-        transaction.disablesAnimations = true
-        withTransaction(transaction) {
-            proxy.scrollTo(RootContentAnchor.top, anchor: .top)
-        }
     }
 
     private var loadMoreButton: some View {

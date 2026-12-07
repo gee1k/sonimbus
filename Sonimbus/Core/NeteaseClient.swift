@@ -208,7 +208,8 @@ final class NeteaseClient: @unchecked Sendable {
     func weapi(
         _ path: String,
         _ payload: [String: Any] = [:],
-        requestTimeout: TimeInterval? = nil
+        requestTimeout: TimeInterval? = nil,
+        absorbResponseCookies: Bool = true
     ) async throws -> Data {
         let authentication = requestAuthentication()
         var body = payload
@@ -227,14 +228,42 @@ final class NeteaseClient: @unchecked Sendable {
         prepare(&request, cookies: authentication.cookies)
         if let requestTimeout { request.timeoutInterval = requestTimeout }
         request.httpBody = Self.encodeForm(encrypted)
-        return try await perform(request, authentication: authentication)
+        return try await perform(
+            request,
+            authentication: authentication,
+            absorbResponseCookies: absorbResponseCookies
+        )
+    }
+
+    /// Plain form POST to `https://music.163.com/api<path>` for endpoints where
+    /// NetEase risk control rejects encrypted requests with `-460` (e.g. artist follow).
+    func plainWebAPI(
+        _ path: String,
+        _ form: [String: String] = [:],
+        requestTimeout: TimeInterval? = nil,
+        absorbResponseCookies: Bool = true
+    ) async throws -> Data {
+        let authentication = requestAuthentication()
+        guard let url = URL(string: "https://music.163.com/api\(path)") else {
+            throw NeteaseAPIError.invalidResponse
+        }
+        var request = URLRequest(url: url)
+        prepare(&request, cookies: authentication.cookies)
+        if let requestTimeout { request.timeoutInterval = requestTimeout }
+        request.httpBody = Self.encodeForm(form)
+        return try await perform(
+            request,
+            authentication: authentication,
+            absorbResponseCookies: absorbResponseCookies
+        )
     }
 
     func eapi(
         _ path: String,
         _ payload: [String: Any] = [:],
         cookieOverrides: [String: String] = [:],
-        desktopIdentity: Bool = false
+        desktopIdentity: Bool = false,
+        absorbResponseCookies: Bool = true
     ) async throws -> Data {
         let authentication = requestAuthentication()
         let apiPath = "/api" + path
@@ -267,7 +296,11 @@ final class NeteaseClient: @unchecked Sendable {
             request.setValue(Self.cookieHeader(cookies: authentication.cookies, extra: header, overrides: header), forHTTPHeaderField: "Cookie")
         }
         request.httpBody = Self.encodeForm(encrypted)
-        return try await perform(request, authentication: authentication)
+        return try await perform(
+            request,
+            authentication: authentication,
+            absorbResponseCookies: absorbResponseCookies
+        )
     }
 
     func decoded<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
@@ -331,7 +364,11 @@ final class NeteaseClient: @unchecked Sendable {
         request.setValue(Self.cookieHeader(cookies: cookies, extra: ["os": "pc", "appver": "3.1.17"], overrides: cookieOverrides), forHTTPHeaderField: "Cookie")
     }
 
-    private func perform(_ request: URLRequest, authentication: RequestAuthentication) async throws -> Data {
+    private func perform(
+        _ request: URLRequest,
+        authentication: RequestAuthentication,
+        absorbResponseCookies: Bool = true
+    ) async throws -> Data {
         try Task.checkCancellation()
         let (data, response) = try await session.data(for: request)
         try Task.checkCancellation()
@@ -341,7 +378,7 @@ final class NeteaseClient: @unchecked Sendable {
         guard let http = response as? HTTPURLResponse else {
             throw NeteaseAPIError.invalidResponse
         }
-        if let url = request.url {
+        if absorbResponseCookies, let url = request.url {
             absorbCookies(from: http, url: url, expectedGeneration: authentication.cookieGeneration)
         }
         guard (200..<300).contains(http.statusCode) else {
@@ -454,17 +491,28 @@ enum PlaybackRequestRetry {
 
 /// Kept by the player across songs; only official audio hosts can be rewritten.
 struct PlaybackCDNPolicy {
-    private var failedHosts: [String: TimeInterval] = [:]
+    private struct HostState {
+        var failedAt: TimeInterval?
+        var answeredAt: TimeInterval?
+    }
+
+    private var hosts: [String: HostState] = [:]
     static let lifetime: TimeInterval = 600
+    private static let cdnSuffix = ".music.126.net"
 
     static func alternate(for url: URL) -> URL? {
-        guard url.scheme == "https", url.user == nil, url.password == nil,
+        guard url.scheme?.lowercased() == "https", url.user == nil, url.password == nil,
               url.port == nil || url.port == 443,
               var components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               let host = components.host?.lowercased(),
-              host.range(of: #"^m[0-9]+c?\.music\.126\.net$"#, options: .regularExpression) != nil else { return nil }
-        let label = String(host.split(separator: ".")[0])
-        components.host = (label.hasSuffix("c") ? String(label.dropLast()) : label + "c") + ".music.126.net"
+              host.hasSuffix(cdnSuffix) else { return nil }
+        var label = host.dropLast(cdnSuffix.count)
+        guard label.first == "m" else { return nil }
+        label = label.dropFirst()
+        let isTwin = label.last == "c"
+        if isTwin { label = label.dropLast() }
+        guard !label.isEmpty, label.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+        components.host = "m\(label)\(isTwin ? "" : "c")\(cdnSuffix)"
         return components.url
     }
 
@@ -477,6 +525,7 @@ struct PlaybackCDNPolicy {
             if current.domain == NSURLErrorDomain && [
                 NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed,
                 NSURLErrorCannotConnectToHost, NSURLErrorTimedOut,
+                NSURLErrorServerCertificateUntrusted,
             ].contains(current.code) { return true }
             if current.domain == "kCFErrorDomainCFNetwork", [1, 2].contains(current.code) { return true }
             if let underlying = current.userInfo[NSUnderlyingErrorKey] as? NSError { pending.append(underlying) }
@@ -486,20 +535,33 @@ struct PlaybackCDNPolicy {
     }
 
     func preferred(_ url: URL, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> URL {
-        guard let host = url.host, let failed = failedHosts[host], now - failed < Self.lifetime,
-              let twin = Self.alternate(for: url), let twinHost = twin.host else { return url }
-        if let failed = failedHosts[twinHost], now - failed < Self.lifetime { return url }
-        return twin
+        guard let twin = Self.alternate(for: url),
+              let host = url.host?.lowercased(),
+              let twinHost = twin.host?.lowercased() else { return url }
+        let state = hosts[host]
+        let twinState = hosts[twinHost]
+        guard isRecentlyFailed(state, now: now) else { return url }
+        guard isRecentlyFailed(twinState, now: now) else { return twin }
+        return (twinState?.answeredAt ?? -.infinity) > (state?.answeredAt ?? -.infinity) ? twin : url
     }
 
     mutating func failover(from url: URL, error: Error, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> URL? {
-        guard Self.isConnectionFailure(error), let twin = Self.alternate(for: url), let host = url.host else { return nil }
-        failedHosts = failedHosts.filter { now - $0.value < Self.lifetime }
-        failedHosts[host] = now
-        return preferred(url, now: now) == twin ? twin : nil
+        guard Self.isConnectionFailure(error),
+              let twin = Self.alternate(for: url),
+              let host = url.host?.lowercased(),
+              let twinHost = twin.host?.lowercased() else { return nil }
+        hosts[host, default: HostState()].failedAt = now
+        guard !isRecentlyFailed(hosts[twinHost], now: now) else { return nil }
+        return twin
     }
 
-    mutating func markReachable(_ url: URL) {
-        if let host = url.host { failedHosts.removeValue(forKey: host) }
+    mutating func markReachable(_ url: URL, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        guard Self.alternate(for: url) != nil, let host = url.host?.lowercased() else { return }
+        hosts[host] = HostState(failedAt: nil, answeredAt: now)
+    }
+
+    private func isRecentlyFailed(_ state: HostState?, now: TimeInterval) -> Bool {
+        guard let failedAt = state?.failedAt else { return false }
+        return now - failedAt < Self.lifetime
     }
 }

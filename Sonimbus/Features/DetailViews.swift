@@ -30,7 +30,10 @@ struct DailySongsView: View {
                     artworkURL: tracks.first?.artworkURL,
                     metadata: "每天更新 · \(tracks.count) 首歌曲",
                     tracks: tracks,
-                    source: .daily
+                    source: .daily,
+                    onDislikeTrack: { track in
+                        Task { await dislike(track) }
+                    }
                 )
             } else if isLoading && cachedTracks == nil {
                 LoadStateView(title: "正在生成今日推荐")
@@ -79,6 +82,26 @@ struct DailySongsView: View {
             errorMessage = error.localizedDescription
         }
         if generation == loadGeneration { isLoading = false }
+    }
+
+    @MainActor
+    private func dislike(_ track: Track) async {
+        guard let key = contentKey else { return }
+        do {
+            let replacement = try await NeteaseAPI.dislikeRecommendedSong(id: track.id)
+            guard key == contentKey, var updated = content.dailySongs.value(for: key) else { return }
+            if let index = updated.firstIndex(where: { $0.id == track.id }) {
+                if updated.contains(where: { $0.id == replacement.id }) {
+                    updated.remove(at: index)
+                } else {
+                    updated[index] = replacement
+                }
+                content.dailySongs.update(for: key, value: updated)
+            }
+            ToastCenter.shared.show("已减少推荐《\(track.name)》，为你换了一首")
+        } catch {
+            ToastCenter.shared.show(error.localizedDescription)
+        }
     }
 }
 
@@ -243,7 +266,7 @@ struct AlbumDetailView: View {
         }
         .accessibilityIdentifier("album-detail-\(albumID)")
         .background(TVBackground(tint: .purple))
-        .task { await load() }
+        .task(id: albumID) { await load() }
     }
 
     @MainActor
@@ -310,6 +333,16 @@ struct ArtistDetailView: View {
                     collectionAction: account.isLoggedIn ? {
                         Task { await account.toggleArtist(response.artist) }
                     } : nil,
+                    managementActionTitle: account.isLoggedIn ? "减少推荐" : nil,
+                    managementActionSymbol: "hand.thumbsdown",
+                    managementAction: account.isLoggedIn ? {
+                        Task {
+                            await account.addToMusicBlacklist(
+                                .artist(response.artist.id),
+                                label: response.artist.name
+                            )
+                        }
+                    } : nil,
                     relatedAlbums: detailContent.albums,
                     relatedMVs: detailContent.mvs,
                     relatedArtists: detailContent.similarArtists
@@ -324,7 +357,7 @@ struct ArtistDetailView: View {
         }
         .accessibilityIdentifier("artist-detail-\(artistID)")
         .background(TVBackground(tint: .blue))
-        .task { await load() }
+        .task(id: artistID) { await load() }
     }
 
     @MainActor
@@ -385,7 +418,9 @@ final class MVPlaybackController {
 
     private weak var audioPlayer: PlayerService?
     private var requestGeneration = 0
+    private var prepareTask: Task<Void, Never>?
     private var timeControlObservation: NSKeyValueObservation?
+    private var itemStatusObservation: NSKeyValueObservation?
 
     private init() {
         let defaults = UserDefaults.standard
@@ -513,8 +548,10 @@ final class MVPlaybackController {
         let resolutions = (detail.availableResolutions.filter { $0 <= 1_080 } + [1_080, 720, 480, 240])
             .filter { seen.insert($0).inserted }
         let id = detail.id
-        Task.detached(priority: .userInitiated) {
+        prepareTask?.cancel()
+        prepareTask = Task.detached(priority: .userInitiated) {
             let result = await Self.resolveStream(mvID: id, resolutions: resolutions)
+            guard !Task.isCancelled else { return }
             await MainActor.run {
                 Self.shared.apply(result, detail: detail, generation: generation)
             }
@@ -556,11 +593,14 @@ final class MVPlaybackController {
     nonisolated private static func resolveStream(mvID: Int, resolutions: [Int]) async -> StreamResult {
         var lastErrorMessage: String?
         for resolution in resolutions {
+            if Task.isCancelled { return .failure("已取消载入") }
             do {
                 let response = try await NeteaseAPI.mvURL(id: mvID, resolution: resolution)
                 if let url = response.streamURL {
                     return .success(url, response.resolution ?? resolution)
                 }
+            } catch is CancellationError {
+                return .failure("已取消载入")
             } catch {
                 lastErrorMessage = error.localizedDescription
             }
@@ -586,10 +626,32 @@ final class MVPlaybackController {
                     Self.shared.isPlaying = player.timeControlStatus == .playing
                 }
             }
+            itemStatusObservation = item.observe(\.status, options: [.new]) { item, _ in
+                Task { @MainActor in
+                    guard Self.shared.player?.currentItem === item,
+                          Self.shared.requestGeneration == generation,
+                          item.status == .failed else { return }
+                    let message = item.error?.localizedDescription ?? "视频流暂时无法播放"
+                    Self.shared.handlePlaybackFailure(message: message)
+                }
+            }
             videoPlayer.play()
         case .failure(let message):
             errorMessage = message
         }
+    }
+
+    private func handlePlaybackFailure(message: String) {
+        timeControlObservation?.invalidate()
+        timeControlObservation = nil
+        itemStatusObservation?.invalidate()
+        itemStatusObservation = nil
+        player?.pause()
+        player = nil
+        isPreparing = false
+        isPlaying = false
+        servedResolution = nil
+        errorMessage = message
     }
 
     private func adjacentSummary(offset: Int) -> MVSummary? {
@@ -635,8 +697,12 @@ final class MVPlaybackController {
 
     private func resetPlayback(clearAudioPlayer: Bool = true) {
         requestGeneration &+= 1
+        prepareTask?.cancel()
+        prepareTask = nil
         timeControlObservation?.invalidate()
         timeControlObservation = nil
+        itemStatusObservation?.invalidate()
+        itemStatusObservation = nil
         player?.pause()
         player = nil
         isPreparing = false
@@ -1171,6 +1237,8 @@ private struct InlineMVPlayer: UIViewRepresentable {
 
 private struct TrackCollectionView: View {
     @State private var pageIndex = 0
+    @State private var showSearch = false
+    @State private var pendingSearchTrack: Track?
     @Environment(\.openNowPlaying) private var openNowPlaying
     let title: String
     let subtitle: String?
@@ -1186,6 +1254,7 @@ private struct TrackCollectionView: View {
     var managementActionTitle: String?
     var managementActionSymbol = "ellipsis"
     var managementAction: (() -> Void)?
+    var onDislikeTrack: ((Track) -> Void)?
     var relatedAlbums: [AlbumSummary] = []
     var relatedMVs: [MVSummary] = []
     var relatedArtists: [ArtistSummary] = []
@@ -1200,6 +1269,7 @@ private struct TrackCollectionView: View {
     var body: some View {
         let originSurface = PlaybackOriginSurface.collection(source.playbackCollectionOrigin)
         let visibleTracks = visibleTracks
+        let trackEntries = TrackListEntry.entries(for: visibleTracks)
         let page = TrackListPage(itemCount: visibleTracks.count, index: pageIndex)
         // List reuses offscreen rows, bounding the focus regions tvOS must inspect.
         List {
@@ -1297,6 +1367,15 @@ private struct TrackCollectionView: View {
                             .buttonStyle(TVPillButtonStyle())
                         }
 
+                        if visibleTracks.count >= 15 {
+                            Button {
+                                showSearch = true
+                            } label: {
+                                Label("搜索歌曲", systemImage: "magnifyingglass")
+                            }
+                            .buttonStyle(TVPillButtonStyle())
+                        }
+
                     }
                     .padding(.top, 10)
                 }
@@ -1320,13 +1399,15 @@ private struct TrackCollectionView: View {
                 .frame(height: 260)
                 .padding(.horizontal, TVTheme.horizontalPadding)
             } else {
-                ForEach(Array(visibleTracks.enumerated())[page.range], id: \.element.id) { index, track in
+                ForEach(trackEntries[page.range]) { entry in
                     TrackRow(
-                        track: track,
-                        index: index,
+                        track: entry.track,
+                        index: entry.index,
                         tracks: visibleTracks,
                         source: source,
-                        originSurface: originSurface
+                        originSurface: originSurface,
+                        occurrence: entry.occurrence,
+                        dislikeAction: onDislikeTrack.map { handler in { handler(entry.track) } }
                     )
                     .padding(.horizontal, TVTheme.horizontalPadding)
                     .listRowInsets(EdgeInsets(top: 4.5, leading: 0, bottom: 4.5, trailing: 0))
@@ -1389,6 +1470,31 @@ private struct TrackCollectionView: View {
             defaultFocus: .action(originSurface, .play)
         )
         .id(page.index)
+        .fullScreenCover(isPresented: $showSearch, onDismiss: {
+            handlePendingSearchTrack(in: visibleTracks, originSurface: originSurface)
+        }) {
+            TrackCollectionSearchView(title: title, tracks: visibleTracks) { selectedTrack in
+                pendingSearchTrack = selectedTrack
+            }
+        }
+    }
+
+    private func handlePendingSearchTrack(
+        in visibleTracks: [Track],
+        originSurface: PlaybackOriginSurface
+    ) {
+        guard let selectedTrack = pendingSearchTrack else { return }
+        pendingSearchTrack = nil
+        let occurrences = TrackOccurrenceCounter.occurrences(for: visibleTracks)
+        let origin: PlaybackOriginFocus
+        if let index = visibleTracks.firstIndex(where: { $0.id == selectedTrack.id }) {
+            pageIndex = index / TrackListPage.size
+            origin = .track(originSurface, trackID: selectedTrack.id, occurrence: occurrences[index])
+        } else {
+            origin = .action(originSurface, .play)
+        }
+        player.play(visibleTracks, source: source, startingAt: selectedTrack)
+        openNowPlaying?(origin)
     }
 }
 

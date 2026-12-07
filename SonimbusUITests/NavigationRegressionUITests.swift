@@ -678,6 +678,201 @@ final class NavigationRegressionUITests: XCTestCase {
         XCTAssertTrue(waitForFocus(app.buttons["播放"].firstMatch, timeout: 3), "唤回控制栏后的第一次确认应直接暂停")
     }
 
+    func testTabBarNowPlayingThroughAlbumAndBackRestoresTabBarFocus() throws {
+        let app = launchFixture()
+        let libraryTab = app.buttons["资料库"].firstMatch
+        let searchTab = app.buttons["搜索"].firstMatch
+        XCTAssertTrue(libraryTab.waitForExistence(timeout: 8))
+        XCTAssertTrue(focus(libraryTab, in: app, timeout: 6))
+
+        XCUIRemote.shared.press(.right)
+        XCTAssertTrue(nowPlayingPage(in: app).waitForExistence(timeout: 5))
+
+        let info = app.buttons["查看歌曲信息"].firstMatch
+        XCTAssertTrue(info.waitForExistence(timeout: 4))
+        XCTAssertTrue(pressUntilFocused(info, direction: .left, attempts: 10))
+        XCUIRemote.shared.press(.select)
+
+        let albumAction = app.buttons["前往专辑"].firstMatch
+        XCTAssertTrue(albumAction.waitForExistence(timeout: 4))
+        XCTAssertTrue(waitForFocus(albumAction, timeout: 4))
+        XCUIRemote.shared.press(.select)
+
+        let albumPage = app.descendants(matching: .any)["album-detail-22000"].firstMatch
+        XCTAssertTrue(albumPage.waitForExistence(timeout: 5))
+        XCTAssertFalse(nowPlayingPage(in: app).exists)
+
+        let playAction = app.buttons["播放"].firstMatch
+        XCTAssertTrue(playAction.waitForExistence(timeout: 4))
+        XCTAssertTrue(waitForFocus(playAction, timeout: 4))
+
+        let albumTrack = app.buttons["track-row-collection-album-22000-\(homeTrackIDs[1])-0"].firstMatch
+        XCTAssertTrue(albumTrack.waitForExistence(timeout: 5))
+        XCTAssertTrue(focus(albumTrack, in: app, timeout: 8))
+        XCUIRemote.shared.press(.select)
+        XCTAssertTrue(nowPlayingPage(in: app).waitForExistence(timeout: 5))
+
+        // Unwind: contextual NowPlaying -> album row -> tabBar NowPlaying -> top Library tab.
+        dismissNowPlaying(in: app)
+        XCTAssertTrue(albumPage.waitForExistence(timeout: 5))
+        XCTAssertTrue(waitForFocus(albumTrack, timeout: 5))
+
+        XCUIRemote.shared.press(.menu)
+        XCTAssertTrue(
+            nowPlayingPage(in: app).waitForExistence(timeout: 5),
+            "从顶部正在播放进入专辑后返回应先回到正在播放"
+        )
+        dismissNowPlaying(in: app)
+        XCTAssertTrue(nowPlayingPage(in: app).waitForNonExistence(timeout: 3))
+        sleep(1)
+        XCTAssertFalse(nowPlayingPage(in: app).exists, "关闭顶部正在播放后不应自动重开")
+        XCTAssertTrue(
+            waitForFocus(libraryTab, timeout: 4),
+            "从顶部正在播放完整返回后焦点应回到资料库标签"
+        )
+
+        XCUIRemote.shared.press(.right)
+        XCTAssertTrue(nowPlayingPage(in: app).waitForExistence(timeout: 5), "应可立即向右重进正在播放")
+        dismissNowPlaying(in: app)
+        XCTAssertTrue(waitForFocus(libraryTab, timeout: 4))
+        XCUIRemote.shared.press(.left)
+        XCTAssertTrue(waitForFocus(searchTab, timeout: 4), "回到顶栏后应可正常横向切换到相邻标签")
+    }
+
+    func testDeepNestedSameAlbumAndQueueSwitchUnwindsEveryLayerAndFocus() throws {
+        let app = launchFixture()
+        let homeSource = app.buttons[homeCardID(surface: "home-recent", trackID: homeTrackIDs[2])].firstMatch
+        XCTAssertTrue(homeSource.waitForExistence(timeout: 8))
+        XCTAssertTrue(focus(homeSource, in: app, timeout: 8))
+        XCUIRemote.shared.press(.select)
+        XCTAssertTrue(nowPlayingPage(in: app).waitForExistence(timeout: 5))
+
+        // Switch tracks via the playback queue before drilling into nested detail layers.
+        let queueButton = app.buttons["显示播放队列"].firstMatch
+        XCTAssertTrue(queueButton.waitForExistence(timeout: 4))
+        XCTAssertTrue(focus(queueButton, in: app, timeout: 6))
+        XCUIRemote.shared.press(.select)
+
+        let queueCard = app.descendants(matching: .any)["queue-track-\(homeTrackIDs[3])"].firstMatch
+        XCTAssertTrue(queueCard.waitForExistence(timeout: 5))
+        XCTAssertTrue(pressUntilFocused(queueCard, direction: .right, attempts: 6))
+        XCUIRemote.shared.press(.select)
+        XCTAssertTrue(waitForFocus(queueCard, timeout: 3))
+        XCUIRemote.shared.press(.menu)
+        XCTAssertTrue(waitForFocus(queueButton, timeout: 4))
+
+        // Layer 1: open Album 22003 (owned by homeTrackIDs[3]) from Now Playing.
+        let info = app.buttons["查看歌曲信息"].firstMatch
+        XCTAssertTrue(pressUntilFocused(info, direction: .left, attempts: 10))
+        XCUIRemote.shared.press(.select)
+        let albumAction = app.buttons["前往专辑"].firstMatch
+        XCTAssertTrue(albumAction.waitForExistence(timeout: 4))
+        XCTAssertTrue(waitForFocus(albumAction, timeout: 4))
+        XCUIRemote.shared.press(.select)
+
+        let albumPage = app.descendants(matching: .any)["album-detail-22003"].firstMatch
+        XCTAssertTrue(albumPage.waitForExistence(timeout: 5))
+        let layer1Track = app.buttons["track-row-collection-album-22003-\(homeTrackIDs[3])-0"].firstMatch
+        XCTAssertTrue(layer1Track.waitForExistence(timeout: 5))
+        XCTAssertTrue(focus(layer1Track, in: app, timeout: 8))
+        XCUIRemote.shared.press(.select)
+        XCTAssertTrue(nowPlayingPage(in: app).waitForExistence(timeout: 5))
+
+        // Layer 2: stack the exact same Album 22003 again and play a different track.
+        XCTAssertTrue(pressUntilFocused(info, direction: .left, attempts: 10))
+        XCUIRemote.shared.press(.select)
+        XCTAssertTrue(albumAction.waitForExistence(timeout: 4))
+        XCTAssertTrue(waitForFocus(albumAction, timeout: 4))
+        XCUIRemote.shared.press(.select)
+        XCTAssertTrue(albumPage.waitForExistence(timeout: 5))
+
+        let layer2Track = app.buttons["track-row-collection-album-22003-\(homeTrackIDs[1])-0"].firstMatch
+        XCTAssertTrue(layer2Track.waitForExistence(timeout: 5))
+        XCTAssertTrue(focus(layer2Track, in: app, timeout: 8))
+        XCUIRemote.shared.press(.select)
+        XCTAssertTrue(nowPlayingPage(in: app).waitForExistence(timeout: 5))
+
+        // Unwind Layer 2 -> NowPlaying -> Layer 1 -> NowPlaying -> Home card.
+        dismissNowPlaying(in: app)
+        XCTAssertTrue(albumPage.waitForExistence(timeout: 5))
+        XCTAssertTrue(waitForFocus(layer2Track, timeout: 5), "应恢复第二层专辑选中的歌曲")
+
+        XCUIRemote.shared.press(.menu)
+        XCTAssertTrue(nowPlayingPage(in: app).waitForExistence(timeout: 5), "第二层专辑返回应回到第二层播放页")
+        dismissNowPlaying(in: app)
+        XCTAssertTrue(albumPage.waitForExistence(timeout: 5))
+        XCTAssertTrue(waitForFocus(layer1Track, timeout: 5), "第一层同专辑页必须保留其独立选中歌曲")
+
+        XCUIRemote.shared.press(.menu)
+        XCTAssertTrue(nowPlayingPage(in: app).waitForExistence(timeout: 5), "第一层专辑返回应回到初始播放页")
+        dismissNowPlaying(in: app)
+        XCTAssertTrue(homeSource.waitForExistence(timeout: 5))
+        XCTAssertTrue(waitForFocus(homeSource, timeout: 5), "最底层应回到首页最初触发播放的卡片")
+    }
+
+    func testNowPlayingMoreMenuToCommentsReturnsFocusToMoreButton() throws {
+        let app = launchFixture(playerActions: true)
+        let source = app.buttons[homeCardID(surface: "home-recent", trackID: homeTrackIDs[0])].firstMatch
+        XCTAssertTrue(source.waitForExistence(timeout: 8))
+        XCTAssertTrue(focus(source, in: app, timeout: 8))
+        XCUIRemote.shared.press(.select)
+        XCTAssertTrue(nowPlayingPage(in: app).waitForExistence(timeout: 5))
+
+        let more = app.buttons["更多操作"].firstMatch
+        XCTAssertTrue(more.waitForExistence(timeout: 5))
+        XCTAssertTrue(focus(more, in: app, timeout: 6))
+        XCUIRemote.shared.press(.select)
+
+        let commentsItem = app.buttons["player-menu-comments"].firstMatch
+        XCTAssertTrue(commentsItem.waitForExistence(timeout: 4))
+        XCTAssertTrue(pressUntilFocused(commentsItem, direction: .down, attempts: 10))
+        XCUIRemote.shared.press(.select)
+
+        let commentsHeading = app.staticTexts["歌曲评论"].firstMatch
+        XCTAssertTrue(commentsHeading.waitForExistence(timeout: 5))
+        XCUIRemote.shared.press(.menu)
+        XCTAssertTrue(commentsHeading.waitForNonExistence(timeout: 4))
+
+        XCTAssertTrue(nowPlayingPage(in: app).exists)
+        XCTAssertTrue(waitForFocus(more, timeout: 4), "关闭评论弹窗后应保持控制栏显示并恢复聚焦更多操作")
+
+        dismissNowPlaying(in: app)
+        XCTAssertTrue(waitForFocus(source, timeout: 5))
+    }
+
+    func testLargePlaylistInCollectionSearchRestoresExactSelectedRow() throws {
+        let app = XCUIApplication()
+        app.launchEnvironment["SONIMBUS_UI_PLAYBACK_FIXTURE"] = "1"
+        app.launchEnvironment["SONIMBUS_UI_LARGE_PLAYLIST"] = "1"
+        app.launch()
+
+        let play = app.buttons["播放"].firstMatch
+        XCTAssertTrue(play.waitForExistence(timeout: 10))
+        XCTAssertTrue(focus(play, in: app, timeout: 6))
+
+        let searchButton = app.buttons["搜索歌曲"].firstMatch
+        XCTAssertTrue(searchButton.waitForExistence(timeout: 4))
+        XCTAssertTrue(pressUntilFocused(searchButton, direction: .right, attempts: 6))
+        XCUIRemote.shared.press(.select)
+
+        let searchHeading = app.staticTexts["在《大歌单回归测试》中搜索"].firstMatch
+        XCTAssertTrue(searchHeading.waitForExistence(timeout: 5))
+
+        let targetSearchRow = app.buttons.matching(
+            NSPredicate(format: "label CONTAINS '测试歌曲 20'")
+        ).firstMatch
+        XCTAssertTrue(pressUntilFocused(targetSearchRow, direction: .down, attempts: 30))
+        XCUIRemote.shared.press(.select)
+
+        XCTAssertTrue(searchHeading.waitForNonExistence(timeout: 4))
+        XCTAssertTrue(nowPlayingPage(in: app).waitForExistence(timeout: 5))
+        dismissNowPlaying(in: app)
+
+        let playlistRow = app.buttons["track-row-collection-playlist-9000000-9000020-0"].firstMatch
+        XCTAssertTrue(playlistRow.waitForExistence(timeout: 5))
+        XCTAssertTrue(waitForFocus(playlistRow, timeout: 5), "歌单内搜索选歌返回后应精准聚焦对应歌曲行")
+    }
+
     private func launchFixture(
         duplicatesAcrossShelves: Bool = false,
         searchFixture: Bool = false,

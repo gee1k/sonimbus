@@ -12,16 +12,20 @@ final class ContentCache<Key: Hashable, Value> {
     }
 
     @ObservationIgnored private let lifetime: TimeInterval
+    @ObservationIgnored private let maxEntries: Int
     @ObservationIgnored private let now: () -> Date
-    @ObservationIgnored private var inFlight: [Key: Task<Value, Error>] = [:]
+    @ObservationIgnored private var inFlight: [Key: (token: UInt64, task: Task<Value, Error>)] = [:]
+    @ObservationIgnored private var nextTaskToken: UInt64 = 0
     private var entries: [Key: Entry] = [:]
     private var generation = 0
 
     init(
         lifetime: TimeInterval,
+        maxEntries: Int = 64,
         now: @escaping () -> Date = Date.init
     ) {
         self.lifetime = lifetime
+        self.maxEntries = max(1, maxEntries)
         self.now = now
     }
 
@@ -46,12 +50,22 @@ final class ContentCache<Key: Hashable, Value> {
     }
 
     func refresh(for key: Key, loader: @escaping Loader) async throws -> Value {
-        try await request(for: key, loader: loader)
+        if let stale = inFlight.removeValue(forKey: key) {
+            stale.task.cancel()
+        }
+        entries.removeValue(forKey: key)
+        return try await request(for: key, loader: loader)
+    }
+
+    func update(for key: Key, value: Value) {
+        let currentDate = now()
+        entries[key] = Entry(value: value, loadedAt: currentDate)
+        evictIfNeeded(at: currentDate)
     }
 
     func removeAll() {
         generation &+= 1
-        inFlight.values.forEach { $0.cancel() }
+        inFlight.values.forEach { $0.task.cancel() }
         inFlight.removeAll()
         entries.removeAll()
     }
@@ -59,20 +73,30 @@ final class ContentCache<Key: Hashable, Value> {
     private func request(for key: Key, loader: @escaping Loader) async throws -> Value {
         if let existing = inFlight[key] {
             let requestGeneration = generation
-            let value = try await existing.value
+            let value = try await existing.task.value
             guard generation == requestGeneration else { throw CancellationError() }
             return value
         }
 
-        removeExpiredEntries(at: now())
+        let startDate = now()
+        removeExpiredEntries(at: startDate)
         let requestGeneration = generation
+        nextTaskToken &+= 1
+        let token = nextTaskToken
         let task = Task { try await loader(key) }
-        inFlight[key] = task
-        defer { if generation == requestGeneration { inFlight[key] = nil } }
+        inFlight[key] = (token, task)
+        defer {
+            if generation == requestGeneration, inFlight[key]?.token == token {
+                inFlight[key] = nil
+            }
+        }
 
         let value = try await task.value
-        guard generation == requestGeneration else { throw CancellationError() }
-        entries[key] = Entry(value: value, loadedAt: now())
+        guard generation == requestGeneration,
+              inFlight[key]?.token == token else { throw CancellationError() }
+        let completedDate = now()
+        entries[key] = Entry(value: value, loadedAt: completedDate)
+        evictIfNeeded(at: completedDate)
         return value
     }
 
@@ -82,6 +106,15 @@ final class ContentCache<Key: Hashable, Value> {
 
     private func removeExpiredEntries(at date: Date) {
         entries = entries.filter { isFresh($0.value, at: date) }
+    }
+
+    private func evictIfNeeded(at date: Date) {
+        guard entries.count > maxEntries else { return }
+        removeExpiredEntries(at: date)
+        while entries.count > maxEntries,
+              let oldestKey = entries.min(by: { $0.value.loadedAt < $1.value.loadedAt })?.key {
+            entries.removeValue(forKey: oldestKey)
+        }
     }
 }
 

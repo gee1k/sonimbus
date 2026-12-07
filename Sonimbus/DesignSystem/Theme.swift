@@ -126,7 +126,7 @@ struct TVPillButtonStyle: ButtonStyle {
     }
 
     private var foregroundColor: Color {
-        if isFocused { return prominent ? .black : .black }
+        if isFocused { return .black }
         if destructive { return TVTheme.accent }
         return .white
     }
@@ -142,31 +142,6 @@ struct TVPillButtonStyle: ButtonStyle {
         if isFocused { return .white.opacity(0.95) }
         if destructive { return TVTheme.accent.opacity(0.55) }
         return .white.opacity(0.14)
-    }
-}
-
-struct TVIconButtonStyle: ButtonStyle {
-    @Environment(\.isFocused) private var isFocused
-    @Environment(\.isEnabled) private var isEnabled
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var size: CGFloat = 58
-    var prominent = false
-    var active = false
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.title2.weight(.semibold))
-            .frame(width: size, height: size)
-            .foregroundStyle(active ? TVTheme.accent : (isFocused || prominent ? Color.black : Color.white))
-            .background(Circle().fill(isFocused || prominent ? Color.white : TVTheme.elevatedSurface))
-            .overlay {
-                Circle().stroke(Color.white.opacity(isFocused ? 0.95 : 0.12), lineWidth: isFocused ? 3 : 1)
-            }
-            .scaleEffect(isFocused && !reduceMotion ? 1.12 : (configuration.isPressed ? 0.94 : 1))
-            .shadow(color: .black.opacity(isFocused ? 0.42 : 0), radius: isFocused ? 18 : 0, y: isFocused ? 9 : 0)
-            .opacity(isEnabled ? 1 : 0.34)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: isFocused)
     }
 }
 
@@ -234,6 +209,24 @@ struct LoadStateView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+struct ToastOverlayView: View {
+    let message: ToastMessage?
+
+    var body: some View {
+        if let message {
+            Text(message.text)
+                .font(.headline)
+                .padding(.horizontal, 28)
+                .padding(.vertical, 18)
+                .glassPanel(cornerRadius: 22)
+                .padding(.bottom, 48)
+                .frame(maxHeight: .infinity, alignment: .bottom)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .allowsHitTesting(false)
+        }
     }
 }
 

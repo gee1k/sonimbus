@@ -55,16 +55,19 @@ enum LyricsParser {
         "orchestra", "orchestration", "instrument", "sampler", "sounddesign", "label",
     ]
 
+    private static let lrcTimeRegex = try! NSRegularExpression(pattern: #"\[(\d+):(\d+)(?:[.:](\d+))?\]"#)
+    private static let yrcLineRegex = try! NSRegularExpression(pattern: #"^\[(\d+),\d+\]"#)
+    private static let yrcWordRegex = try! NSRegularExpression(pattern: #"\(\d+,\d+,\d+\)"#)
+    private static let instrumentalCreditRegex = try! NSRegularExpression(pattern: #"^作(词|曲)\s*[:：]"#)
+
     static func parseLRC(_ lrc: String) -> [(time: TimeInterval, text: String)] {
         var output: [(TimeInterval, String)] = []
-        let pattern = #"\[(\d+):(\d+)(?:[.:](\d+))?\]"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
 
         for rawLine in lrc.components(separatedBy: .newlines) {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
             guard !line.isEmpty else { continue }
             let range = NSRange(line.startIndex..., in: line)
-            let matches = regex.matches(in: line, range: range)
+            let matches = lrcTimeRegex.matches(in: line, range: range)
             guard let last = matches.last,
                   let contentStart = Range(last.range, in: line)?.upperBound else { continue }
             let content = String(line[contentStart...]).trimmingCharacters(in: .whitespaces)
@@ -89,20 +92,18 @@ enum LyricsParser {
 
     /// Convert verbatim timings into the line-based lyrics used by the TV UI.
     static func parseYRC(_ yrc: String) -> [(time: TimeInterval, text: String)] {
-        let linePattern = try! NSRegularExpression(pattern: #"^\[(\d+),\d+\]"#)
-        let wordPattern = try! NSRegularExpression(pattern: #"\(\d+,\d+,\d+\)"#)
         var lines: [(time: TimeInterval, text: String)] = []
         for raw in yrc.components(separatedBy: .newlines) {
             let line = raw.trimmingCharacters(in: .whitespaces)
             let range = NSRange(line.startIndex..., in: line)
-            guard let head = linePattern.firstMatch(in: line, range: range),
+            guard let head = yrcLineRegex.firstMatch(in: line, range: range),
                   let timeRange = Range(head.range(at: 1), in: line),
                   let milliseconds = Double(line[timeRange]),
                   let headRange = Range(head.range, in: line) else { continue }
             let content = String(line[headRange.upperBound...])
             let contentRange = NSRange(content.startIndex..., in: content)
-            guard wordPattern.firstMatch(in: content, range: contentRange) != nil else { continue }
-            let text = wordPattern.stringByReplacingMatches(
+            guard yrcWordRegex.firstMatch(in: content, range: contentRange) != nil else { continue }
+            let text = yrcWordRegex.stringByReplacingMatches(
                 in: content, range: contentRange, withTemplate: ""
             ).trimmingCharacters(in: .whitespaces)
             if !text.isEmpty { lines.append((milliseconds / 1_000, text)) }
@@ -125,9 +126,10 @@ enum LyricsParser {
         let instrumentalMarker = "纯音乐，请欣赏"
         if primary.count <= 10, primary.contains(where: { $0.text.contains(instrumentalMarker) }) {
             output.isInstrumental = true
-            primary.removeAll {
-                $0.text.contains(instrumentalMarker)
-                    || $0.text.range(of: #"^作(词|曲)\s*[:：]"#, options: .regularExpression) != nil
+            primary.removeAll { item in
+                let range = NSRange(item.text.startIndex..., in: item.text)
+                return item.text.contains(instrumentalMarker)
+                    || instrumentalCreditRegex.firstMatch(in: item.text, range: range) != nil
             }
         }
 
@@ -135,15 +137,38 @@ enum LyricsParser {
             LyricLine(id: $0.offset, time: $0.element.time, text: $0.element.text)
         }
 
-        func merge(_ body: String?, keyPath: WritableKeyPath<LyricLine, String?>) {
-            guard let body, !body.isEmpty else { return }
-            let secondary = parseLRC(body).filter { !$0.text.isEmpty }
-            for index in lines.indices {
-                let time = lines[index].time
-                if let nearest = secondary.min(by: { abs($0.time - time) < abs($1.time - time) }),
-                   abs(nearest.time - time) < 0.3 {
-                    lines[index][keyPath: keyPath] = nearest.text
+        // Mutual nearest-neighbor pairing within 1.5s handles YRC/LRC timing drift
+        // without letting one secondary line attach to two primary lines.
+        let lineTimes = lines.map(\.time)
+        func nearestIndex(to time: TimeInterval, in sortedTimes: [TimeInterval]) -> Int? {
+            guard !sortedTimes.isEmpty else { return nil }
+            var low = 0
+            var high = sortedTimes.count - 1
+            while low < high {
+                let mid = (low + high) / 2
+                if sortedTimes[mid] < time {
+                    low = mid + 1
+                } else {
+                    high = mid
                 }
+            }
+            if low == 0 { return 0 }
+            let prevDelta = abs(sortedTimes[low - 1] - time)
+            let currDelta = abs(sortedTimes[low] - time)
+            return prevDelta <= currDelta ? low - 1 : low
+        }
+
+        func merge(_ body: String?, keyPath: WritableKeyPath<LyricLine, String?>) {
+            guard let body, !body.isEmpty, !lineTimes.isEmpty else { return }
+            let secondary = parseLRC(body).filter { !$0.text.isEmpty }
+            guard !secondary.isEmpty else { return }
+            let secondaryTimes = secondary.map(\.time)
+            let primaryForSecondary = secondaryTimes.map { nearestIndex(to: $0, in: lineTimes) }
+            for (index, time) in lineTimes.enumerated() {
+                guard let match = nearestIndex(to: time, in: secondaryTimes),
+                      primaryForSecondary[match] == index,
+                      abs(secondaryTimes[match] - time) < 1.5 else { continue }
+                lines[index][keyPath: keyPath] = secondary[match].text
             }
         }
 

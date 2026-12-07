@@ -72,7 +72,8 @@ final class PlaybackQueueController: UICollectionViewController {
 
     func update(tracks: [Track], currentID: Int?, focusRequest: PlaybackQueueFocusRequest?) {
         loadViewIfNeeded()
-        let changed = self.tracks != tracks
+        let changed = self.tracks.count != tracks.count
+            || zip(self.tracks, tracks).contains { $0.id != $1.id }
         let currentChanged = self.currentID != currentID
         let focusedID = focusedIndex.flatMap { self.tracks.indices.contains($0.item) ? self.tracks[$0.item].id : nil }
         self.tracks = tracks

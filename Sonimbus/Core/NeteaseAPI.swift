@@ -51,8 +51,73 @@ enum NeteaseAPI {
         return try JSONDecoder().decode(QRCheckResponse.self, from: data)
     }
 
-    static func logout() async {
-        _ = try? await client.weapi("/logout", requestTimeout: 2)
+    static func logout(detachedCookies: [String: String]? = nil) async {
+        let cookies = detachedCookies ?? client.authenticationCookies()
+        guard !cookies.isEmpty else { return }
+        let detached = NeteaseClient(persistsAuthentication: false, configuration: .ephemeral)
+        detached.replaceAuthentication(with: cookies)
+        _ = try? await detached.weapi("/logout", requestTimeout: 2, absorbResponseCookies: false)
+    }
+
+    enum CookieLoginError: LocalizedError, Equatable {
+        case invalidHeader
+        case validationFailed
+
+        var errorDescription: String? {
+            switch self {
+            case .invalidHeader:
+                "请输入包含有效 MUSIC_U 的 Cookie（可同时包含 __csrf）"
+            case .validationFailed:
+                "Cookie 登录验证失败，请检查 Cookie 是否过期或格式是否正确"
+            }
+        }
+    }
+
+    /// Parses a browser `Cookie` header into authentication cookies (`MUSIC_U`, optional `__csrf`).
+    static func parseCookieLoginHeader(_ header: String) throws -> [String: String] {
+        var parsed: [String: String] = [:]
+        for part in header.split(separator: ";") {
+            let pair = part.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            let name = pair[0].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard name == "MUSIC_U" || name == "__csrf" else { continue }
+            guard pair.count == 2, parsed[name] == nil else {
+                throw CookieLoginError.invalidHeader
+            }
+            let value = pair[1].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !value.isEmpty, value.utf8.allSatisfy({
+                $0 >= 0x21 && $0 <= 0x7E && $0 != 0x22 && $0 != 0x2C && $0 != 0x5C
+            }) else {
+                throw CookieLoginError.invalidHeader
+            }
+            parsed[name] = value
+        }
+        guard parsed["MUSIC_U"] != nil else { throw CookieLoginError.invalidHeader }
+        return parsed
+    }
+
+    /// Validates a browser Cookie in an isolated client before replacing the active session.
+    static func loginWithCookie(
+        _ header: String,
+        using candidate: NeteaseClient = NeteaseClient(persistsAuthentication: false, configuration: .ephemeral)
+    ) async throws -> NeteaseClient {
+        let cookies = try parseCookieLoginHeader(header)
+        try Task.checkCancellation()
+        candidate.replaceAuthentication(with: cookies)
+        do {
+            guard let profile = try await account(client: candidate),
+                  profile.userId > 0,
+                  candidate.isLoggedIn else {
+                throw CookieLoginError.validationFailed
+            }
+            try Task.checkCancellation()
+            return candidate
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as CookieLoginError {
+            throw error
+        } catch {
+            throw CookieLoginError.validationFailed
+        }
     }
 
     static func refreshLogin() async throws {
@@ -110,6 +175,74 @@ enum NeteaseAPI {
     static func dailySongs() async throws -> [Track] {
         try await weapi(RecommendSongsResponse.self, "/v3/discovery/recommend/songs")
             .data?.dailySongs ?? []
+    }
+
+    private struct RecommendDislikeResponse: Decodable {
+        let data: Track
+
+        private enum CodingKeys: String, CodingKey { case data }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            let track = try container.decode(Track.self, forKey: .data)
+            guard track.id > 0,
+                  !track.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .data,
+                    in: container,
+                    debugDescription: "Replacement track is incomplete"
+                )
+            }
+            data = track
+        }
+    }
+
+    static func dislikeRecommendedSong(id: Int) async throws -> Track {
+        try await eapi(
+            RecommendDislikeResponse.self,
+            "/v2/discovery/recommend/dislike",
+            ["resId": id, "resType": 4, "sceneType": 1],
+            desktopIdentity: true
+        ).data
+    }
+
+    static func addToMusicBlacklist(_ target: MusicBlacklistTarget) async throws {
+        guard client.isLoggedIn else { throw NeteaseAPIError.needLogin }
+        guard target.contentID > 0 else {
+            throw NeteaseAPIError.business(code: 400, message: "无法识别这项音乐内容")
+        }
+        _ = try await eapi(
+            CodeOnly.self,
+            "/music-blacklist/add",
+            ["contentType": target.contentType, "contentIdList": [String(target.contentID)]],
+            desktopIdentity: true
+        )
+    }
+
+    static func songCommentThread(songID: Int) -> String { "R_SO_4_\(songID)" }
+
+    static func songComments(songID: Int, limit: Int = 20, offset: Int = 0) async throws -> SongCommentsPage {
+        guard songID > 0 else {
+            throw NeteaseAPIError.business(code: 400, message: "无法识别这首歌曲")
+        }
+        return try await eapi(
+            SongCommentsPage.self,
+            "/v1/resource/comments/\(songCommentThread(songID: songID))",
+            ["limit": limit, "offset": offset]
+        )
+    }
+
+    static func likeComment(songID: Int, commentID: Int, like: Bool) async throws {
+        guard client.isLoggedIn else { throw NeteaseAPIError.needLogin }
+        guard songID > 0, commentID > 0 else {
+            throw NeteaseAPIError.business(code: 400, message: "无法识别这条评论")
+        }
+        _ = try await eapi(
+            CodeOnly.self,
+            like ? "/v1/comment/like" : "/v1/comment/unlike",
+            ["threadId": songCommentThread(songID: songID), "commentId": String(commentID)],
+            desktopIdentity: true
+        )
     }
 
     private struct NewSongResponse: Decodable {
@@ -286,10 +419,19 @@ enum NeteaseAPI {
         let missing = response.playlist.trackIds
             .map(\.id)
             .filter { !known.contains($0) && missingIDs.insert($0).inserted }
-        if !missing.isEmpty, let fetched = try? await songDetails(ids: missing) {
-            tracks.append(contentsOf: fetched.songs)
-            privileges.append(contentsOf: fetched.privileges ?? [])
+        if !missing.isEmpty {
+            do {
+                let fetched = try await songDetails(ids: missing)
+                tracks.append(contentsOf: fetched.songs)
+                privileges.append(contentsOf: fetched.privileges ?? [])
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // Keep tracks already returned by /v6/playlist/detail when a
+                // supplementary detail chunk fails transiently.
+            }
         }
+        try Task.checkCancellation()
         let order = response.playlist.trackIds.enumerated().reduce(into: [Int: Int]()) { result, item in
             if result[item.element.id] == nil { result[item.element.id] = item.offset }
         }
@@ -322,6 +464,7 @@ enum NeteaseAPI {
         var songs: [Track] = []
         var privileges: [TrackPrivilege] = []
         for chunk in ids.chunked(size: 500) {
+            try Task.checkCancellation()
             let objects = "[" + chunk.map { "{\"id\":\($0)}" }.joined(separator: ",") + "]"
             let response = try await eapi(SongDetailResponse.self, "/v3/song/detail", ["c": objects], desktopIdentity: true)
             songs.append(contentsOf: response.songs)
@@ -422,10 +565,12 @@ enum NeteaseAPI {
 
     static func songURLs(ids: [Int], level: String = "lossless") async throws -> [SongURLData] {
         let ids = "[" + ids.map(String.init).joined(separator: ",") + "]"
+        var payload: [String: Any] = ["ids": ids, "level": level, "encodeType": "flac"]
+        if level == "sky" { payload["immerseType"] = "c51" }
         return try await eapi(
             SongURLResponse.self,
             "/song/enhance/player/url/v1",
-            ["ids": ids, "level": level, "encodeType": "flac"]
+            payload
         ).data
     }
 
@@ -439,10 +584,13 @@ enum NeteaseAPI {
         }
         struct Entry: Decodable {
             let song: Track?
-            private enum CodingKeys: String, CodingKey { case data }
+            let playTime: Int64?
+            private enum CodingKeys: String, CodingKey { case data, playTime }
             init(from decoder: Decoder) throws {
                 let container = try? decoder.container(keyedBy: CodingKeys.self)
                 song = try? container?.decode(Track.self, forKey: .data)
+                playTime = (try? container?.decode(Int64.self, forKey: .playTime))
+                    ?? (try? container?.decode(Int.self, forKey: .playTime)).map(Int64.init)
             }
         }
         let data: Body?
@@ -451,7 +599,7 @@ enum NeteaseAPI {
             var seen = Set<Int>()
             return (data?.list ?? []).compactMap { entry in
                 guard let song = entry.song, song.id > 0, seen.insert(song.id).inserted else { return nil }
-                return PlayRecordItem(song: song)
+                return PlayRecordItem(song: song, playTime: entry.playTime)
             }
         }
     }
@@ -644,11 +792,12 @@ enum NeteaseAPI {
     }
 
     static func subscribeArtist(id: Int, subscribe: Bool) async throws {
-        _ = try await weapi(
-            CodeOnly.self,
+        // Following an artist through encrypted endpoints can be refused with -460.
+        let data = try await client.plainWebAPI(
             "/artist/\(subscribe ? "sub" : "unsub")",
-            ["artistId": id, "artistIds": "[\(id)]"]
+            ["artistId": String(id), "artistIds": "[\(id)]"]
         )
+        _ = try client.decoded(CodeOnly.self, from: data)
     }
 
     private struct PlayRecordResponse: Decodable {
@@ -671,6 +820,13 @@ enum NeteaseAPI {
         let size: Int64?
         let maxSize: Int64?
 
+        init(data: [CloudSongItem]?, hasMore: Bool?, size: Int64?, maxSize: Int64?) {
+            self.data = data
+            self.hasMore = hasMore
+            self.size = size
+            self.maxSize = maxSize
+        }
+
         private enum CodingKeys: String, CodingKey {
             case data, hasMore, size, maxSize
         }
@@ -692,6 +848,30 @@ enum NeteaseAPI {
             "/v1/cloud/get",
             ["limit": limit, "offset": offset]
         )
+    }
+
+    /// Loads every page of the account's Cloud Disk library (beyond the 1,000-song first page).
+    static func allCloudSongs(pageSize: Int = 1_000, maxPages: Int = 20) async throws -> CloudResponse {
+        var allItems: [CloudSongItem] = []
+        var seenIDs = Set<Int>()
+        var size: Int64?
+        var maxSize: Int64?
+        var offset = 0
+        var hasMore = true
+
+        for _ in 0..<max(1, maxPages) {
+            try Task.checkCancellation()
+            let page = try await cloudSongs(limit: pageSize, offset: offset)
+            if size == nil { size = page.size }
+            if maxSize == nil { maxSize = page.maxSize }
+            let batch = page.data ?? []
+            let fresh = batch.filter { $0.songId > 0 && seenIDs.insert($0.songId).inserted }
+            allItems.append(contentsOf: fresh)
+            offset += batch.count
+            hasMore = page.hasMore == true && !batch.isEmpty && !fresh.isEmpty
+            if !hasMore { break }
+        }
+        return CloudResponse(data: allItems, hasMore: hasMore, size: size, maxSize: maxSize)
     }
 
     static func deleteCloudSong(id: Int) async throws {

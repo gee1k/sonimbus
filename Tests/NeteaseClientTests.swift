@@ -99,12 +99,13 @@ func persistentDesktopIdentity() throws {
     #expect(cookie.contains("MUSIC_U=test"))
 }
 
-@Test("最近播放保留服务端时间顺序、去重且跳过无效记录")
+@Test("最近播放保留服务端时间顺序、去重、播放时间且跳过无效记录")
 func recentSongResponseKeepsChronologicalOrder() throws {
-    let json = #"{"data":{"list":[{"data":{"id":20,"name":"new"}},{"data":null},{"data":{"id":10,"name":"old"}},null,{"data":{"id":20,"name":"duplicate"}},{"data":{"id":0}}]}}"#
+    let json = #"{"data":{"list":[{"playTime":1731600000000,"data":{"id":20,"name":"new"}},{"data":null},{"playTime":1731500000000,"data":{"id":10,"name":"old"}},null,{"playTime":1731400000000,"data":{"id":20,"name":"duplicate"}},{"data":{"id":0}}]}}"#
     let response = try JSONDecoder().decode(NeteaseAPI.RecentSongsResponse.self, from: Data(json.utf8))
     #expect(response.records.map(\.song.id) == [20, 10])
     #expect(response.records.first?.song.name == "new")
+    #expect(response.records.first?.playTime == 1_731_600_000_000)
 }
 
 @Test("暂时断连只重试一次；业务拒绝和离线不重试")
@@ -162,4 +163,38 @@ func officialCDNFailoverIsScopedAndExpires() throws {
     policy.markReachable(original)
     #expect(policy.preferred(original, now: 13) == original)
     #expect(policy.failover(from: original, error: NeteaseAPIError.http(403), now: 14) == nil)
+
+    // Case-insensitive host keys, untrusted certificate failover, and answeredAt preference.
+    let uppercase = try #require(URL(string: "https://M801.MUSIC.126.NET/abc/file.flac?token=a%2Bb"))
+    var casePolicy = PlaybackCDNPolicy()
+    let certError = URLError(.serverCertificateUntrusted)
+    #expect(casePolicy.failover(from: uppercase, error: certError, now: 100) == twin)
+    #expect(casePolicy.preferred(uppercase, now: 101) == twin)
+    casePolicy.markReachable(twin, now: 105)
+    #expect(casePolicy.failover(from: twin, error: wrapped, now: 110) == nil)
+    // Both failed recently, but twin answered at 105 while original never answered.
+    #expect(casePolicy.preferred(original, now: 111) == twin)
+}
+
+@Test("Cookie 登录解析严格校验 MUSIC_U 与可选 __csrf")
+func parsesAndValidatesCookieLoginHeaders() throws {
+    let valid = try NeteaseAPI.parseCookieLoginHeader("foo=bar; MUSIC_U=abc123; __csrf=xyz999; other=1")
+    #expect(valid == ["MUSIC_U": "abc123", "__csrf": "xyz999"])
+
+    let onlyMusicU = try NeteaseAPI.parseCookieLoginHeader("MUSIC_U=token-only")
+    #expect(onlyMusicU == ["MUSIC_U": "token-only"])
+
+    for invalid in [
+        "",
+        "__csrf=only",
+        "MUSIC_U=",
+        "MUSIC_U=a; MUSIC_U=b",
+        "MUSIC_U=\"quoted\"",
+        "MUSIC_U=has space",
+        "MUSIC_U=has,comma",
+    ] {
+        #expect(throws: NeteaseAPI.CookieLoginError.invalidHeader) {
+            _ = try NeteaseAPI.parseCookieLoginHeader(invalid)
+        }
+    }
 }

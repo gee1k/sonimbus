@@ -360,6 +360,7 @@ final class AccountStore {
             guard generation == accountGeneration, isLoggedIn else { return false }
             if savedPart {
                 await refreshLibrary()
+                guard generation == accountGeneration, isLoggedIn else { return false }
                 playlistRevision &+= 1
                 ToastCenter.shared.show("部分资料已保存：\(error.localizedDescription)")
             } else {
@@ -417,6 +418,28 @@ final class AccountStore {
         }
     }
 
+    func addToMusicBlacklist(_ target: MusicBlacklistTarget, label: String) async {
+        guard isLoggedIn else {
+            ToastCenter.shared.show("登录后即可管理推荐偏好")
+            return
+        }
+        let generation = accountGeneration
+        do {
+            try await NeteaseAPI.addToMusicBlacklist(target)
+            guard generation == accountGeneration, isLoggedIn else { return }
+            ToastCenter.shared.show("已加入黑名单，将减少推荐\(label)")
+        } catch {
+            guard generation == accountGeneration, isLoggedIn else { return }
+            ToastCenter.shared.show(error.localizedDescription)
+        }
+    }
+
+    func completeCookieLogin(_ rawCookie: String) async throws {
+        guard !isSwitchingAccount, !isBootstrapping else { throw AccountChangeError.busy }
+        let verifiedClient = try await NeteaseAPI.loginWithCookie(rawCookie)
+        try await completeLogin(using: verifiedClient)
+    }
+
     func completeLogin(using client: NeteaseClient) async throws {
         guard !isSwitchingAccount, !isBootstrapping else { throw AccountChangeError.busy }
         isSwitchingAccount = true
@@ -439,7 +462,11 @@ final class AccountStore {
         UserDefaults.standard.set(newProfile.userId, forKey: Self.lastUserIDKey)
         bootstrapError = nil
         hasBootstrapped = true
+        let activeGeneration = accountGeneration
         await refreshLibrary()
+        guard activeGeneration == accountGeneration,
+              profile?.userId == newProfile.userId,
+              isLoggedIn else { return }
         refreshCookieOncePerDay()
         identityRevision &+= 1
     }
@@ -493,12 +520,13 @@ final class AccountStore {
             }
             try SavedAccountStorage.write(archive)
             savedAccountArchive = archive
+            let outgoingCookies = NeteaseClient.shared.authenticationCookies()
             refreshCookieTask?.cancel()
             refreshCookieTask = nil
-            await NeteaseAPI.logout()
             NeteaseClient.shared.clearAuthentication()
             clearAccountData()
             bootstrapError = nil
+            await NeteaseAPI.logout(detachedCookies: outgoingCookies)
         } catch {
             ToastCenter.shared.show(error.localizedDescription)
         }

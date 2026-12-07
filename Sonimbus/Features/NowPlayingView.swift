@@ -25,13 +25,13 @@ private enum NowPlayingFocus: Hashable {
 struct NowPlayingView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.resetFocus) private var resetFocus
+    @Environment(\.openRouteFromNowPlaying) private var openRouteFromNowPlaying
+    @Environment(\.openSongComments) private var openSongComments
     @Environment(PlayerService.self) private var player
     @Environment(AccountStore.self) private var account
-    @Environment(ToastCenter.self) private var toast
-    @Environment(\.openRouteFromNowPlaying) private var openRouteFromNowPlaying
     @Namespace private var focusScope
-    let isActive: Bool
     let activationGeneration: Int
+    var isExternalModalPresented = false
     let onDismiss: () -> Void
     @State private var interaction = NowPlayingInteractionState()
     @State private var idleGeneration = 0
@@ -39,6 +39,8 @@ struct NowPlayingView: View {
     @State private var backgroundBreathes = false
     @State private var isInfoPresented = false
     @State private var isMorePresented = false
+    @State private var isDismantling = false
+    @State private var focusToRestoreAfterExternalModal: NowPlayingFocus?
     @State private var queueFocusRequest: PlaybackQueueFocusRequest?
     @State private var queueFocusGeneration = 0
     @State private var requestedControlFocus: NowPlayingFocus? = .play
@@ -85,25 +87,30 @@ struct NowPlayingView: View {
                             }
                     }
                 }
-                .disabled(isMorePresented)
+                .disabled(isMorePresented || isExternalModalPresented)
                 .padding(.horizontal, 76)
                 .padding(.vertical, 22)
                 // An input overlay stays registered and unobscured while the
                 // controls animate, so consecutive remote presses remain valid.
                 immersiveSurface
-                    .disabled(interaction.showsControls || isInfoPresented || isMorePresented)
-                    .allowsHitTesting(!interaction.showsControls && !isInfoPresented && !isMorePresented)
+                    .disabled(interaction.showsControls || isInfoPresented || isMorePresented || isExternalModalPresented)
+                    .allowsHitTesting(!interaction.showsControls && !isInfoPresented && !isMorePresented && !isExternalModalPresented)
                     .accessibilityHidden(interaction.showsControls)
                     .opacity(interaction.showsControls ? 0 : 1)
                     .transaction { $0.animation = nil }
             }
-            toastOverlay
             if isMorePresented, let track = player.currentTrack {
                 NowPlayingMoreActionsPanel(track: track, isLiked: account.isLiked(track),
                                            ownedPlaylists: account.ownedPlaylists,
                                            sourcePlaylistID: player.source.playlistID,
                                            album: navigableAlbum, artists: navigableArtists,
-                                           close: closeMoreActions, openDetail: { route in
+                                           close: closeMoreActions,
+                                           openComments: {
+                                               focusToRestoreAfterExternalModal = .moreActions
+                                               isMorePresented = false
+                                               openSongComments?(track)
+                                           },
+                                           openDetail: { route in
                                                isMorePresented = false
                                                openDetail(route)
                                            })
@@ -111,13 +118,9 @@ struct NowPlayingView: View {
             }
         }
         .focusScope(focusScope)
-        .modifier(
-            NowPlayingExitCommand(
-                isActive: true,
-                action: handlePlayerExit
-            )
-        )
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: toast.current)
+        .onAppear { isDismantling = false }
+        .onDisappear { isDismantling = true }
+        .onExitCommand(perform: handlePlayerExit)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: interaction.showsControls)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: isInfoPresented)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: isMorePresented)
@@ -131,25 +134,37 @@ struct NowPlayingView: View {
         .task(id: idleGeneration) {
             await hideControlsAfterIdleIfNeeded()
         }
-        .onChange(of: isActive) { _, active in
-            if !active {
-                isInfoPresented = false
-                isMorePresented = false
-                modeFocusFallback = nil
-                focusedControl = nil
-                idleGeneration &+= 1
+        .onChange(of: isExternalModalPresented) { wasPresented, isPresented in
+            if isPresented {
+                markInteraction()
+            } else if wasPresented, !isDismantling {
+                let target = focusToRestoreAfterExternalModal ?? .play
+                focusToRestoreAfterExternalModal = nil
+                interaction.showControls()
+                markInteraction()
+                Task { @MainActor in
+                    await Task.yield()
+                    guard !isDismantling, !isExternalModalPresented else { return }
+                    requestControlFocus(target)
+                }
             }
         }
         .onChange(of: player.currentTrack?.id) { oldID, newID in
-            guard isActive else { return }
             if oldID != newID, let newID {
+                let wasShowingInfo = isInfoPresented
                 isInfoPresented = false
                 interaction.clearLyricSelection()
                 // Keep the view identity, current control and immersive mode when
-                // a song changes. Only an empty-to-playing transition needs focus.
+                // a song changes. Restore focus if an empty player or info sheet closed.
                 if oldID == nil {
                     interaction.showControls()
                     pendingPlaybackFocusTrackID = newID
+                } else if wasShowingInfo {
+                    Task { @MainActor in
+                        await Task.yield()
+                        guard !isDismantling, interaction.showsControls, !isInfoPresented else { return }
+                        requestControlFocus(.info)
+                    }
                 }
                 markInteraction()
             } else if newID == nil {
@@ -157,7 +172,7 @@ struct NowPlayingView: View {
             }
         }
         .onChange(of: focusedControl) { _, focus in
-            guard isActive, let focus else { return }
+            guard let focus else { return }
             if focus != modeFocusFallback {
                 modeFocusFallback = nil
             }
@@ -166,8 +181,13 @@ struct NowPlayingView: View {
             }
         }
         .onChange(of: player.isPlaying) { _, playing in
-            if isActive, playing {
+            if playing {
                 markInteraction()
+            }
+        }
+        .onChange(of: player.isLoadingPersonalFM) { _, _ in
+            if player.currentTrack == nil {
+                requestEmptyPlayerFocus()
             }
         }
     }
@@ -175,7 +195,7 @@ struct NowPlayingView: View {
     private var background: some View {
         ZStack {
             TVBackground(tint: TVTheme.magenta)
-            if let url = player.currentTrack?.artworkURL {
+            if let url = player.currentTrack?.album.picUrl.flatMap({ ArtworkURL.make($0, size: 200) }) {
                 CachedRemoteImage(url: url) { phase in
                     if case .success(let image) = phase {
                         image.resizable().scaledToFill()
@@ -183,10 +203,11 @@ struct NowPlayingView: View {
                         Color.clear
                     }
                 }
-                .blur(radius: 100)
+                .blur(radius: 48)
                 .saturation(1.28)
                 .contrast(1.06)
                 .brightness(-0.05)
+                .drawingGroup()
                 .opacity(backgroundBreathes ? 0.43 : 0.32)
                 .scaleEffect(backgroundBreathes ? 1.34 : 1.20)
                 .offset(
@@ -209,22 +230,6 @@ struct NowPlayingView: View {
                 endPoint: .bottom
             )
             .ignoresSafeArea()
-        }
-    }
-
-    @ViewBuilder
-    private var toastOverlay: some View {
-        if let toast = toast.current {
-            Text(toast.text)
-                .font(.headline)
-                .padding(.horizontal, 28)
-                .padding(.vertical, 18)
-                .glassPanel(cornerRadius: 22)
-                .padding(.bottom, 48)
-                .frame(maxHeight: .infinity, alignment: .bottom)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-                .allowsHitTesting(false)
-                .zIndex(3)
         }
     }
 
@@ -267,9 +272,10 @@ struct NowPlayingView: View {
 
             HStack(spacing: 24) {
                 if !player.isLoadingPersonalFM {
-                    if player.source != .personalFM, !player.recentTracks.isEmpty {
+                    let resumeTracks = player.visibleTracks(player.recentTracks)
+                    if player.source != .personalFM, !resumeTracks.isEmpty {
                         Button {
-                            player.play(player.recentTracks, source: .recent)
+                            player.play(resumeTracks, source: .recent)
                         } label: {
                             Label("播放最近听过", systemImage: "clock.arrow.circlepath")
                         }
@@ -326,7 +332,9 @@ struct NowPlayingView: View {
 
     private var emptyPrimaryFocus: NowPlayingFocus {
         guard !player.isLoadingPersonalFM else { return .emptyReturn }
-        if player.source != .personalFM, !player.recentTracks.isEmpty { return .emptyResume }
+        if player.source != .personalFM, !player.visibleTracks(player.recentTracks).isEmpty {
+            return .emptyResume
+        }
         if account.isLoggedIn { return .emptyFM }
         return .emptyReturn
     }
@@ -685,7 +693,7 @@ struct NowPlayingView: View {
     private var songInfoButton: some View {
         Button {
             focusedControl = nil
-                isInfoPresented = true
+            isInfoPresented = true
             markInteraction()
         } label: {
             Image(systemName: "info.circle")
@@ -818,18 +826,6 @@ struct NowPlayingView: View {
         )
         .focused($focusedControl, equals: focus)
         .prefersDefaultFocus(requestedControlFocus == focus, in: focusScope)
-        .overlay {
-            if modeFocusFallback == focus {
-                Image(systemName: symbol)
-                    .font(.system(size: 26, weight: .semibold))
-                    .foregroundStyle(.black)
-                    .frame(width: 62, height: 62)
-                    .background(.white, in: Circle())
-                    .scaleEffect(reduceMotion ? 1 : 1.08)
-                    .shadow(color: .black.opacity(0.30), radius: 14, y: 7)
-                    .allowsHitTesting(false)
-            }
-        }
         .disabled(!interaction.showsControls)
         .accessibilityLabel(isActive ? "隐藏\(label)" : "显示\(label)")
     }
@@ -859,6 +855,7 @@ struct NowPlayingView: View {
         markInteraction()
         Task { @MainActor in
             await Task.yield()
+            guard !isDismantling, !isMorePresented, !isExternalModalPresented else { return }
             requestControlFocus(.moreActions)
         }
     }
@@ -895,19 +892,21 @@ struct NowPlayingView: View {
     }
 
     private func requestControlFocus(_ target: NowPlayingFocus) {
+        guard !isDismantling else { return }
         requestedControlFocus = target
         focusedControl = nil
         Task { @MainActor in
             await Task.yield()
-            guard isActive, requestedControlFocus == target else { return }
+            guard !isDismantling, requestedControlFocus == target else { return }
             focusedControl = target
             resetFocus(in: focusScope)
         }
     }
 
     private func restoreControlsAfterNativeFocus(_ target: NowPlayingFocus) {
-        guard isActive, player.currentTrack != nil, interaction.showsControls,
-              interaction.panel != .queue, !isMorePresented, !isInfoPresented else { return }
+        guard !isDismantling, player.currentTrack != nil, interaction.showsControls,
+              interaction.panel != .queue, !isMorePresented, !isInfoPresented,
+              !isExternalModalPresented else { return }
         requestControlFocus(target)
     }
 
@@ -916,7 +915,6 @@ struct NowPlayingView: View {
         guard let trackID = pendingPlaybackFocusTrackID else { return }
         await Task.yield()
         guard !Task.isCancelled,
-              isActive,
               player.currentTrack?.id == trackID,
               interaction.panel != .queue,
               !isInfoPresented else { return }
@@ -936,7 +934,6 @@ struct NowPlayingView: View {
             defer { isTimelineFocusEnabled = true }
             try? await Task.sleep(for: .milliseconds(240))
             guard !Task.isCancelled,
-                  isActive,
                   interaction.showsControls,
                   interaction.panel != .queue,
                   !isInfoPresented else { return }
@@ -1026,17 +1023,18 @@ struct NowPlayingView: View {
 
     @MainActor
     private func activatePlayerIfNeeded() async {
-        guard isActive else { return }
         interaction.activate()
         // The presentation transition already animates entry; a second delayed
         // layout change made the page feel like it settled twice.
         expandsStage = interaction.panel != .artwork
         isInfoPresented = false
+        isMorePresented = false
+        focusToRestoreAfterExternalModal = nil
         isTimelineFocusEnabled = true
         focusedControl = nil
         requestedControlFocus = .play
         await Task.yield()
-        guard !Task.isCancelled, isActive else { return }
+        guard !Task.isCancelled else { return }
         guard player.currentTrack != nil else {
             pendingPlaybackFocusTrackID = nil
             requestEmptyPlayerFocus()
@@ -1050,7 +1048,6 @@ struct NowPlayingView: View {
     @MainActor
     private func expandStageIfNeeded() async {
         guard !expandsStage,
-              isActive,
               player.currentTrack != nil,
               interaction.panel != .artwork else { return }
         if reduceMotion {
@@ -1075,21 +1072,23 @@ struct NowPlayingView: View {
 
     @MainActor
     private func hideControlsAfterIdleIfNeeded() async {
-        guard isActive,
+        guard !isDismantling,
               interaction.showsControls,
               interaction.panel != .queue,
               !isInfoPresented,
               !isMorePresented,
+              !isExternalModalPresented,
               player.currentTrack != nil,
               player.isPlaying,
               focusedControl != .moreActions else { return }
         try? await Task.sleep(for: .seconds(6))
         guard !Task.isCancelled,
-              isActive,
+              !isDismantling,
               interaction.showsControls,
               interaction.panel != .queue,
               !isInfoPresented,
               !isMorePresented,
+              !isExternalModalPresented,
               player.isPlaying,
               focusedControl != .moreActions else { return }
         interaction.hideControlsForIdle()
@@ -1101,9 +1100,10 @@ struct NowPlayingView: View {
     }
 
     private func requestEmptyPlayerFocus() {
+        guard !isDismantling else { return }
         Task { @MainActor in
             await Task.yield()
-            guard isActive, player.currentTrack == nil else { return }
+            guard !isDismantling, player.currentTrack == nil else { return }
             focusedControl = emptyPrimaryFocus
             resetFocus(in: focusScope)
         }
@@ -1115,7 +1115,7 @@ struct NowPlayingView: View {
         markInteraction()
         Task { @MainActor in
             await Task.yield()
-            guard interaction.showsControls else { return }
+            guard !isDismantling, interaction.showsControls, !isInfoPresented else { return }
             requestControlFocus(.info)
         }
     }
@@ -1139,20 +1139,6 @@ struct NowPlayingView: View {
         return !lines.isEmpty
     }
 
-}
-
-private struct NowPlayingExitCommand: ViewModifier {
-    let isActive: Bool
-    let action: () -> Void
-
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if isActive {
-            content.onExitCommand(perform: action)
-        } else {
-            content
-        }
-    }
 }
 
 private enum NowPlayingInfoFocus: Hashable {
@@ -1541,9 +1527,6 @@ private struct TVSeekBar: View {
         .onChange(of: isFocused) { _, focused in
             onFocusChange(focused)
         }
-        .accessibilityLabel("播放进度")
-        .accessibilityValue("\(DisplayFormatter.duration(progress)) / \(DisplayFormatter.duration(duration))")
-        .accessibilityHint("左右轻扫可快退或快进十秒")
     }
 }
 
@@ -1657,6 +1640,7 @@ private struct NowPlayingMoreActionsPanel: View {
     let album: AlbumRef?
     let artists: [ArtistRef]
     let close: () -> Void
+    let openComments: () -> Void
     let openDetail: (AppRoute) -> Void
 
     var body: some View {
@@ -1706,6 +1690,20 @@ private struct NowPlayingMoreActionsPanel: View {
                                     close()
                                 }
                             }
+                            item("查看歌曲评论", id: "comments", symbol: "text.bubble") {
+                                openComments()
+                            }
+                            if account.isLoggedIn {
+                                item("减少推荐此歌曲", id: "blacklist", symbol: "hand.thumbsdown") {
+                                    Task {
+                                        await account.addToMusicBlacklist(
+                                            .song(track.id),
+                                            label: "《\(track.name)》"
+                                        )
+                                    }
+                                    close()
+                                }
+                            }
                         }
                     }
                     .padding(16)
@@ -1722,6 +1720,12 @@ private struct NowPlayingMoreActionsPanel: View {
         .accessibilityIdentifier("now-playing-more-panel")
         .onExitCommand(perform: back)
         .onMoveCommand { if $0 == .left, page != .actions { back() } }
+        .onChange(of: track.id) { _, _ in
+            if page == .artists {
+                page = .actions
+                focusedItem = "like"
+            }
+        }
         .task { focusedItem = "like" }
     }
 

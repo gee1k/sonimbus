@@ -574,6 +574,7 @@ struct SongURLData: Decodable, Hashable {
     let type: String?
     let level: String?
     let time: Int?
+    let code: Int?
     let freeTrialInfo: FreeTrialInfo?
 }
 
@@ -586,15 +587,17 @@ struct PlayRecordItem: Decodable, Hashable {
     let playCount: Int
     let score: Int
     let song: Track
+    let playTime: Int64?
 
-    init(song: Track) {
+    init(song: Track, playTime: Int64? = nil) {
         self.song = song
         playCount = 0
         score = 0
+        self.playTime = playTime
     }
 
     private enum CodingKeys: String, CodingKey {
-        case playCount, score, song
+        case playCount, score, song, playTime
     }
 
     init(from decoder: Decoder) throws {
@@ -602,6 +605,8 @@ struct PlayRecordItem: Decodable, Hashable {
         playCount = (try? container.decode(Int.self, forKey: .playCount)) ?? 0
         score = (try? container.decode(Int.self, forKey: .score)) ?? 0
         song = try container.decode(Track.self, forKey: .song)
+        playTime = (try? container.decode(Int64.self, forKey: .playTime))
+            ?? (try? container.decode(Int.self, forKey: .playTime)).map(Int64.init)
     }
 }
 
@@ -609,6 +614,7 @@ struct CloudSongItem: Decodable, Hashable, Identifiable {
     let songId: Int
     let songName: String?
     let artist: String?
+    let fileName: String?
     let fileSize: Int64
     let simpleSong: Track?
 
@@ -632,13 +638,14 @@ struct CloudSongItem: Decodable, Hashable, Identifiable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case songId, songName, artist, fileSize, simpleSong, privateCloud
+        case songId, songName, artist, fileName, fileSize, simpleSong, privateCloud
     }
 
     private struct PrivateCloud: Decodable {
         let songId: Int?
         let song: String?
         let artist: String?
+        let fileName: String?
         let fileSize: Int64?
     }
 
@@ -651,8 +658,141 @@ struct CloudSongItem: Decodable, Hashable, Identifiable {
         songName = (try? container.decode(String.self, forKey: .songName))
             ?? nested?.song ?? simpleSong?.name
         artist = (try? container.decode(String.self, forKey: .artist)) ?? nested?.artist
+        fileName = (try? container.decode(String.self, forKey: .fileName)) ?? nested?.fileName
         fileSize = (try? container.decode(Int64.self, forKey: .fileSize))
             ?? nested?.fileSize ?? 0
+    }
+}
+
+enum MusicBlacklistTarget: Hashable, Sendable {
+    case song(Int)
+    case artist(Int)
+
+    var contentType: String {
+        switch self {
+        case .song: "song"
+        case .artist: "artist"
+        }
+    }
+
+    var contentID: Int {
+        switch self {
+        case .song(let id), .artist(let id): id
+        }
+    }
+}
+
+struct SongCommentAuthor: Decodable, Hashable {
+    let userId: Int
+    let nickname: String
+    let avatarUrl: String?
+
+    var avatarArtworkURL: URL? { avatarUrl.flatMap { ArtworkURL.make($0, size: 120) } }
+
+    private enum CodingKeys: String, CodingKey { case userId, nickname, avatarUrl }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        userId = (try? container.decode(Int.self, forKey: .userId)) ?? 0
+        nickname = (try? container.decode(String.self, forKey: .nickname)) ?? "网易云用户"
+        avatarUrl = try? container.decode(String.self, forKey: .avatarUrl)
+    }
+}
+
+struct SongCommentReply: Decodable, Hashable {
+    let user: SongCommentAuthor?
+    let content: String?
+}
+
+struct SongComment: Decodable, Hashable, Identifiable {
+    let id: Int
+    let content: String
+    let time: Int64
+    let timeStr: String?
+    var likedCount: Int
+    var liked: Bool
+    let user: SongCommentAuthor
+    let replied: SongCommentReply?
+
+    private enum CodingKeys: String, CodingKey {
+        case commentId, content, time, timeStr, likedCount, liked, user, beReplied
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(Int.self, forKey: .commentId)
+        content = (try? container.decode(String.self, forKey: .content)) ?? ""
+        time = (try? container.decode(Int64.self, forKey: .time)) ?? 0
+        timeStr = try? container.decode(String.self, forKey: .timeStr)
+        likedCount = (try? container.decode(Int.self, forKey: .likedCount)) ?? 0
+        liked = (try? container.decode(Bool.self, forKey: .liked)) ?? false
+        user = (try? container.decode(SongCommentAuthor.self, forKey: .user))
+            ?? SongCommentAuthor(userId: 0, nickname: "网易云用户", avatarUrl: nil)
+        let replies = (try? container.decode([SongCommentReply].self, forKey: .beReplied)) ?? []
+        replied = replies.first(where: { $0.content?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false })
+    }
+}
+
+private extension SongCommentAuthor {
+    init(userId: Int, nickname: String, avatarUrl: String?) {
+        self.userId = userId
+        self.nickname = nickname
+        self.avatarUrl = avatarUrl
+    }
+}
+
+struct SongCommentsPage: Decodable {
+    let hotComments: [SongComment]
+    let comments: [SongComment]
+    let total: Int
+    let more: Bool
+
+    private enum CodingKeys: String, CodingKey { case hotComments, comments, total, more }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        hotComments = (try? container.decode([SongComment].self, forKey: .hotComments)) ?? []
+        comments = (try? container.decode([SongComment].self, forKey: .comments)) ?? []
+        total = (try? container.decode(Int.self, forKey: .total)) ?? 0
+        more = (try? container.decode(Bool.self, forKey: .more)) ?? false
+    }
+}
+
+enum TrackSearchFilter {
+    static func matches(_ track: Track, query: String, extraText: String? = nil) -> Bool {
+        let terms = query
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(whereSeparator: \.isWhitespace)
+            .map { normalize(String($0)) }
+            .filter { !$0.isEmpty }
+        guard !terms.isEmpty else { return true }
+        let haystacks = [
+            track.name,
+            track.artistNames,
+            track.album.name,
+            track.subtitle ?? "",
+            extraText ?? "",
+        ].map(normalize)
+        return terms.allSatisfy { term in
+            haystacks.contains { $0.contains(term) }
+        }
+    }
+
+    private static func normalize(_ value: String) -> String {
+        value.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: .current)
+    }
+}
+
+enum TrackOccurrenceCounter {
+    /// Computes each track's zero-based occurrence index in O(N) time.
+    static func occurrences(for tracks: [Track]) -> [Int] {
+        var counts: [Int: Int] = [:]
+        counts.reserveCapacity(tracks.count)
+        return tracks.map { track in
+            let current = counts[track.id, default: 0]
+            counts[track.id] = current + 1
+            return current
+        }
     }
 }
 
@@ -697,5 +837,35 @@ enum DisplayFormatter {
         guard let milliseconds else { return nil }
         let date = Date(timeIntervalSince1970: TimeInterval(milliseconds) / 1_000)
         return String(Calendar.current.component(.year, from: date))
+    }
+
+    static func relativePlayTime(
+        _ milliseconds: Int64?,
+        now: Date = .now,
+        calendar: Calendar = .current
+    ) -> String? {
+        guard let milliseconds, milliseconds > 0 else { return nil }
+        let date = Date(timeIntervalSince1970: TimeInterval(milliseconds) / 1_000)
+        let elapsed = now.timeIntervalSince(date)
+        if elapsed < 60, elapsed >= -60 { return "刚刚" }
+        if elapsed >= 60, elapsed < 3_600 {
+            return "\(Int(elapsed / 60)) 分钟前"
+        }
+        let hour = calendar.component(.hour, from: date)
+        let minute = calendar.component(.minute, from: date)
+        if calendar.isDate(date, inSameDayAs: now) {
+            return String(format: "今天 %02d:%02d", hour, minute)
+        }
+        if let yesterday = calendar.date(byAdding: .day, value: -1, to: now),
+           calendar.isDate(date, inSameDayAs: yesterday) {
+            return String(format: "昨天 %02d:%02d", hour, minute)
+        }
+        let month = calendar.component(.month, from: date)
+        let day = calendar.component(.day, from: date)
+        let year = calendar.component(.year, from: date)
+        if year == calendar.component(.year, from: now) {
+            return "\(month) 月 \(day) 日"
+        }
+        return String(format: "%04d-%02d-%02d", year, month, day)
     }
 }

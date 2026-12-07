@@ -25,6 +25,26 @@ func matchesAlternativeTrackByDuration() {
     #expect(!UnblockService.automaticRetrySources.contains("酷狗音乐"))
 }
 
+@Test("灰歌补全去除翻唱后缀并避免 Live 与伴奏版本冲突")
+func unblockMatcherCleansCoverSuffixAndAvoidsVersionConflict() {
+    #expect(UnblockService.cleanedTitle("晴天 (cover: 周杰伦)") == "晴天")
+    #expect(UnblockService.cleanedTitle("晴天（翻自：周杰伦）") == "晴天")
+    let track = Track(
+        id: 1,
+        name: "晴天 (cover: 原唱)",
+        artists: [ArtistRef(id: 2, name: "周杰伦")],
+        album: AlbumRef(id: 3, name: "叶惠美", picUrl: nil),
+        durationMS: 269_000
+    )
+    #expect(UnblockService.keyword(for: track) == "晴天 周杰伦")
+    let candidates = [
+        UnblockService.Candidate(id: "live", title: "晴天 (Live)", artist: "周杰伦", durationMS: 269_000),
+        UnblockService.Candidate(id: "inst", title: "晴天 (伴奏)", artist: "周杰伦", durationMS: 269_500),
+        UnblockService.Candidate(id: "studio", title: "晴天", artist: "周杰伦", durationMS: 268_800),
+    ]
+    #expect(UnblockService.preferredMatchIndex(candidates: candidates, for: track) == 2)
+}
+
 @Test("歌曲解锁关闭后隐藏不可用歌曲")
 func filtersUnavailableTracksWhenSongUnlockIsOff() throws {
     let playable = try JSONDecoder().decode(
@@ -266,4 +286,72 @@ func decodesMVShapes() throws {
     #expect(stream.streamURL?.scheme == "https")
     #expect(stream.resolution == 1_080)
     #expect(stream.expiresIn == 1_200)
+}
+
+@Test("歌曲评论、云盘文件名、播放地址状态码与相对时间解析正常")
+func decodesUpstreamModelsAndFormatsRelativeTime() throws {
+    let urlData = try JSONDecoder().decode(
+        SongURLData.self,
+        from: Data(#"{"id":10,"url":null,"code":-110}"#.utf8)
+    )
+    #expect(urlData.code == -110)
+
+    let cloudItem = try JSONDecoder().decode(
+        CloudSongItem.self,
+        from: Data(#"{"songId":99,"songName":"夜曲","artist":"周杰伦","fileName":"yequ-flac.flac","fileSize":1024}"#.utf8)
+    )
+    #expect(cloudItem.fileName == "yequ-flac.flac")
+
+    let commentsJSON = #"""
+    {
+      "total": 12345,
+      "more": true,
+      "hotComments": [
+        {
+          "commentId": 1,
+          "content": "经典永不过时",
+          "time": 1700000000000,
+          "timeStr": "2023-11-15",
+          "likedCount": 888,
+          "liked": true,
+          "user": { "userId": 7, "nickname": "听众甲" },
+          "beReplied": [{ "user": { "userId": 8, "nickname": "听众乙" }, "content": "同感" }]
+        }
+      ],
+      "comments": [
+        {
+          "commentId": 2,
+          "content": "客厅音响效果太棒了",
+          "time": 1700001000000,
+          "likedCount": 3,
+          "liked": false,
+          "user": { "userId": 9, "nickname": "听众丙" }
+        }
+      ]
+    }
+    """#
+    let page = try JSONDecoder().decode(SongCommentsPage.self, from: Data(commentsJSON.utf8))
+    #expect(page.total == 12_345)
+    #expect(page.more)
+    #expect(page.hotComments.first?.replied?.content == "同感")
+    #expect(page.comments.first?.user.nickname == "听众丙")
+
+    let track = Track(
+        id: 10,
+        name: "七里香",
+        artists: [ArtistRef(id: 1, name: "周杰伦")],
+        album: AlbumRef(id: 2, name: "七里香", picUrl: nil),
+        durationMS: 299_000
+    )
+    #expect(TrackSearchFilter.matches(track, query: "周杰伦 flac", extraText: "qilixiang.flac"))
+    #expect(!TrackSearchFilter.matches(track, query: "林俊杰"))
+    #expect(TrackOccurrenceCounter.occurrences(for: [track, track]) == [0, 1])
+
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(secondsFromGMT: 8 * 3_600)!
+    let now = calendar.date(from: DateComponents(year: 2026, month: 12, day: 6, hour: 20, minute: 30))!
+    #expect(DisplayFormatter.relativePlayTime(Int64((now.timeIntervalSince1970 - 20) * 1_000), now: now, calendar: calendar) == "刚刚")
+    #expect(DisplayFormatter.relativePlayTime(Int64((now.timeIntervalSince1970 - 600) * 1_000), now: now, calendar: calendar) == "10 分钟前")
+    #expect(DisplayFormatter.relativePlayTime(Int64((now.timeIntervalSince1970 - 7_200) * 1_000), now: now, calendar: calendar) == "今天 18:30")
+    #expect(DisplayFormatter.relativePlayTime(Int64((now.timeIntervalSince1970 - 86_400) * 1_000), now: now, calendar: calendar) == "昨天 20:30")
 }

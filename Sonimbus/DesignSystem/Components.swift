@@ -372,6 +372,7 @@ struct MVCard: View {
 
 struct TrackCard: View {
     @Environment(\.openNowPlaying) private var openNowPlaying
+    @Environment(\.openSongComments) private var openSongComments
     @Environment(AccountStore.self) private var account
     @Environment(PlayerService.self) private var player
 
@@ -429,6 +430,18 @@ struct TrackCard: View {
             Button(account.isLiked(track) ? "取消喜欢" : "喜欢") {
                 Task { await account.toggleLike(track) }
             }
+            if let openSongComments {
+                Button("查看评论", systemImage: "text.bubble") {
+                    openSongComments(track)
+                }
+            }
+            if account.isLoggedIn {
+                Button("减少类似推荐", systemImage: "hand.thumbsdown") {
+                    Task {
+                        await account.addToMusicBlacklist(.song(track.id), label: "《\(track.name)》")
+                    }
+                }
+            }
         }
     }
 
@@ -440,6 +453,7 @@ struct TrackCard: View {
 struct TrackRow: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.openNowPlaying) private var openNowPlaying
+    @Environment(\.openSongComments) private var openSongComments
     @Environment(AccountStore.self) private var account
     @Environment(PlayerService.self) private var player
 
@@ -448,6 +462,9 @@ struct TrackRow: View {
     let tracks: [Track]
     let source: PlaySource
     let originSurface: PlaybackOriginSurface
+    var occurrence: Int = 0
+    var trailingAccessoryText: String?
+    var dislikeAction: (() -> Void)?
     var cloudMatchAction: (() -> Void)?
     var cloudDeleteAction: (() -> Void)?
 
@@ -502,6 +519,13 @@ struct TrackRow: View {
                         .lineLimit(1)
                 }
                 Spacer()
+                if let trailingAccessoryText, !trailingAccessoryText.isEmpty {
+                    Text(trailingAccessoryText)
+                        .font(.system(size: 20, weight: .medium, design: .rounded).monospacedDigit())
+                        .lineLimit(1)
+                        .opacity(0.54)
+                        .padding(.trailing, 10)
+                }
                 Text(DisplayFormatter.duration(track.duration))
                     .font(.system(size: 24, weight: .regular, design: .rounded).monospacedDigit())
                     .lineLimit(1)
@@ -544,6 +568,22 @@ struct TrackRow: View {
             Button(account.isLiked(track) ? "取消喜欢" : "喜欢") {
                 Task { await account.toggleLike(track) }
             }
+            if let openSongComments {
+                Button("查看评论", systemImage: "text.bubble") {
+                    openSongComments(track)
+                }
+            }
+            if let dislikeAction {
+                Button("不感兴趣", systemImage: "hand.thumbsdown") {
+                    dislikeAction()
+                }
+            } else if account.isLoggedIn {
+                Button("减少类似推荐", systemImage: "hand.thumbsdown") {
+                    Task {
+                        await account.addToMusicBlacklist(.song(track.id), label: "《\(track.name)》")
+                    }
+                }
+            }
             if let playlistID = source.playlistID,
                let playlist = account.ownedPlaylists.first(where: { $0.id == playlistID }) {
                 Button("从《\(playlist.name)》中移除", role: .destructive) {
@@ -564,10 +604,26 @@ struct TrackRow: View {
     private func presentNowPlaying() {
         openNowPlaying?(.track(originSurface, trackID: track.id, occurrence: occurrence))
     }
+}
 
-    private var occurrence: Int {
-        tracks.prefix(index).reduce(into: 0) { count, candidate in
-            if candidate.id == track.id { count += 1 }
+struct TrackListEntryID: Hashable {
+    let trackID: Int
+    let occurrence: Int
+}
+
+struct TrackListEntry: Identifiable {
+    let index: Int
+    let track: Track
+    let occurrence: Int
+
+    var id: TrackListEntryID {
+        TrackListEntryID(trackID: track.id, occurrence: occurrence)
+    }
+
+    static func entries(for tracks: [Track]) -> [TrackListEntry] {
+        let occurrences = TrackOccurrenceCounter.occurrences(for: tracks)
+        return tracks.enumerated().map { index, track in
+            TrackListEntry(index: index, track: track, occurrence: occurrences[index])
         }
     }
 }
@@ -575,10 +631,12 @@ struct TrackRow: View {
 private struct PlaybackOriginFocusContext {
     let binding: FocusState<PlaybackOriginFocus?>.Binding
     let scope: Namespace.ID
+    let isScopeVisible: Bool
 }
 
 private struct TVInitialFocusModifier<Value: Hashable>: ViewModifier {
     @Environment(\.resetFocus) private var resetFocus
+    @Environment(\.playbackFocusRestorationRequest) private var restorationRequest
     @State private var hasRequestedInitialFocus = false
 
     let binding: FocusState<Value?>.Binding
@@ -589,9 +647,11 @@ private struct TVInitialFocusModifier<Value: Hashable>: ViewModifier {
         content
             .focusScope(scope)
             .task(id: target) {
-                guard !hasRequestedInitialFocus, let target else { return }
+                guard !hasRequestedInitialFocus,
+                      restorationRequest == nil,
+                      let target else { return }
                 await Task.yield()
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, restorationRequest == nil else { return }
                 hasRequestedInitialFocus = true
                 binding.wrappedValue = target
                 resetFocus(in: scope)
@@ -620,18 +680,21 @@ private struct PlaybackOriginFocusModifier: ViewModifier {
     @ViewBuilder
     func body(content: Content) -> some View {
         if let context {
+            let matchesRequest = context.isScopeVisible && request?.origin == target
             content
                 .id(target)
                 .focused(context.binding, equals: target)
-                .prefersDefaultFocus(request?.origin == target, in: context.scope)
+                .prefersDefaultFocus(matchesRequest, in: context.scope)
                 .onChange(of: isFocused) { _, focused in
                     guard focused,
+                          context.isScopeVisible,
                           let request,
                           request.origin == target else { return }
                     completeRestoration?(request)
                 }
                 .task(id: request?.generation) {
                     guard isFocused,
+                          context.isScopeVisible,
                           let request,
                           request.origin == target else { return }
                     completeRestoration?(request)
@@ -643,69 +706,126 @@ private struct PlaybackOriginFocusModifier: ViewModifier {
 }
 
 private struct PlaybackOriginFocusScopeModifier: ViewModifier {
+    private struct InitialFocusKey: Equatable {
+        let isVisible: Bool
+        let target: PlaybackOriginFocus?
+    }
+
+    private struct RestorationKey: Equatable {
+        let isVisible: Bool
+        let generation: Int?
+    }
+
     @Environment(\.playbackFocusRestorationRequest) private var request
+    @Environment(\.completePlaybackFocusRestoration) private var completeRestoration
     @Environment(\.resetFocus) private var resetFocus
     let surfaces: Set<PlaybackOriginSurface>
     let defaultFocus: PlaybackOriginFocus?
     @Namespace private var focusScope
     @FocusState private var focusedOrigin: PlaybackOriginFocus?
     @State private var hasRequestedInitialFocus = false
+    @State private var isScopeVisible = false
 
     func body(content: Content) -> some View {
         ScrollViewReader { proxy in
             content
                 .environment(
                     \.playbackOriginFocusContext,
-                    PlaybackOriginFocusContext(binding: $focusedOrigin, scope: focusScope)
+                    PlaybackOriginFocusContext(
+                        binding: $focusedOrigin,
+                        scope: focusScope,
+                        isScopeVisible: isScopeVisible
+                    )
                 )
                 .focusScope(focusScope)
+                .onAppear { isScopeVisible = true }
+                .onDisappear { isScopeVisible = false }
                 .modifier(
                     PlaybackDefaultFocusModifier(
                         binding: $focusedOrigin,
-                        target: request.flatMap { request in
-                            surfaces.contains(request.origin.surface) ? request.origin : nil
-                        } ?? defaultFocus
+                        target: activeRestorationTarget ?? (hasRequestedInitialFocus ? nil : defaultFocus)
                     )
                 )
-                .task(id: defaultFocus) {
+                .task(id: InitialFocusKey(isVisible: isScopeVisible, target: defaultFocus)) {
                     guard !hasRequestedInitialFocus,
+                          isScopeVisible,
                           request == nil,
                           let defaultFocus else { return }
                     await nextMainRunLoop()
-                    guard !Task.isCancelled, request == nil else { return }
+                    guard !Task.isCancelled, isScopeVisible, request == nil else { return }
                     focusedOrigin = defaultFocus
                     await nextMainRunLoop()
                     guard !Task.isCancelled,
+                          isScopeVisible,
                           request == nil,
                           focusedOrigin == defaultFocus else { return }
                     hasRequestedInitialFocus = true
                     resetFocus(in: focusScope)
                 }
-                .task(id: request?.generation) {
-                    guard let request,
+                .task(id: RestorationKey(isVisible: isScopeVisible, generation: request?.generation)) {
+                    guard isScopeVisible,
+                          let request,
                           surfaces.contains(request.origin.surface) else { return }
                     focusedOrigin = nil
                     await nextMainRunLoop()
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, isScopeVisible else { return }
                     var transaction = Transaction()
                     transaction.disablesAnimations = true
                     withTransaction(transaction) {
                         proxy.scrollTo(request.origin.surface, anchor: .center)
                     }
                     await nextMainRunLoop()
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, isScopeVisible else { return }
                     withTransaction(transaction) {
                         proxy.scrollTo(request.origin, anchor: .center)
                     }
                     await nextMainRunLoop()
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, isScopeVisible else { return }
                     focusedOrigin = request.origin
                     await nextMainRunLoop()
+                    guard !Task.isCancelled, isScopeVisible else { return }
+                    if focusedOrigin == request.origin {
+                        resetFocus(in: focusScope)
+                    }
+                    // Allow lazy List/LazyVStack rows time to materialize before retrying
+                    // or falling back when the original track/card was removed or evicted.
+                    try? await Task.sleep(for: .milliseconds(250))
                     guard !Task.isCancelled,
-                          focusedOrigin == request.origin else { return }
-                    resetFocus(in: focusScope)
+                          isScopeVisible,
+                          self.request == request,
+                          focusedOrigin != request.origin else { return }
+                    withTransaction(transaction) {
+                        proxy.scrollTo(request.origin, anchor: .center)
+                    }
+                    await nextMainRunLoop()
+                    guard !Task.isCancelled, isScopeVisible, self.request == request else { return }
+                    focusedOrigin = request.origin
+                    await nextMainRunLoop()
+                    guard !Task.isCancelled, isScopeVisible, self.request == request else { return }
+                    if focusedOrigin == request.origin {
+                        resetFocus(in: focusScope)
+                    }
+                    try? await Task.sleep(for: .milliseconds(150))
+                    guard !Task.isCancelled,
+                          isScopeVisible,
+                          self.request == request,
+                          focusedOrigin != request.origin else { return }
+                    if let defaultFocus {
+                        focusedOrigin = defaultFocus
+                        await nextMainRunLoop()
+                        guard !Task.isCancelled, isScopeVisible else { return }
+                        resetFocus(in: focusScope)
+                    }
+                    completeRestoration?(request)
                 }
         }
+    }
+
+    private var activeRestorationTarget: PlaybackOriginFocus? {
+        guard isScopeVisible, let request, surfaces.contains(request.origin.surface) else {
+            return nil
+        }
+        return request.origin
     }
 
     @MainActor
@@ -722,17 +842,50 @@ private struct PlaybackDefaultFocusModifier: ViewModifier {
     let binding: FocusState<PlaybackOriginFocus?>.Binding
     let target: PlaybackOriginFocus?
 
-    @ViewBuilder
     func body(content: Content) -> some View {
-        if let target {
-            content.defaultFocus(binding, target, priority: .userInitiated)
-        } else {
-            content
+        content.defaultFocus(
+            binding,
+            target,
+            priority: target == nil ? .automatic : .userInitiated
+        )
+    }
+}
+
+private struct RootTabScrollResetModifier: ViewModifier {
+    @Environment(\.rootTabActivationGeneration) private var generation
+    @State private var lastAppliedGeneration = 0
+    let proxy: ScrollViewProxy
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear {
+                scheduleResetIfNeeded(for: generation)
+            }
+            .onChange(of: generation) { _, targetGeneration in
+                scheduleResetIfNeeded(for: targetGeneration)
+            }
+    }
+
+    private func scheduleResetIfNeeded(for targetGeneration: Int) {
+        guard targetGeneration > 0, targetGeneration != lastAppliedGeneration else { return }
+        lastAppliedGeneration = targetGeneration
+        Task { @MainActor in
+            await Task.yield()
+            guard !Task.isCancelled, targetGeneration == generation else { return }
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                proxy.scrollTo(RootContentAnchor.top, anchor: .top)
+            }
         }
     }
 }
 
 extension View {
+    func resetScrollOnRootTabActivation(using proxy: ScrollViewProxy) -> some View {
+        modifier(RootTabScrollResetModifier(proxy: proxy))
+    }
+
     func tvInitialFocus<Value: Hashable>(
         _ binding: FocusState<Value?>.Binding,
         target: Value?,

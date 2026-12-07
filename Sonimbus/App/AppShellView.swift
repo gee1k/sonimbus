@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 private struct OpenNowPlayingKey: EnvironmentKey {
     static let defaultValue: ((PlaybackOriginFocus) -> Void)? = nil
@@ -8,12 +9,17 @@ private struct OpenRouteFromNowPlayingKey: EnvironmentKey {
     static let defaultValue: ((AppRoute) -> Void)? = nil
 }
 
+private struct OpenSongCommentsKey: EnvironmentKey {
+    static let defaultValue: ((Track) -> Void)? = nil
+}
+
 private struct RootTabActivationKey: EnvironmentKey {
     static let defaultValue = 0
 }
 
 struct PlaybackFocusRestorationRequest: Equatable {
     let origin: PlaybackOriginFocus
+    let pathDepth: Int
     let generation: Int
 }
 
@@ -34,6 +40,11 @@ extension EnvironmentValues {
     var openRouteFromNowPlaying: ((AppRoute) -> Void)? {
         get { self[OpenRouteFromNowPlayingKey.self] }
         set { self[OpenRouteFromNowPlayingKey.self] = newValue }
+    }
+
+    var openSongComments: ((Track) -> Void)? {
+        get { self[OpenSongCommentsKey.self] }
+        set { self[OpenSongCommentsKey.self] = newValue }
     }
 
     var rootTabActivationGeneration: Int {
@@ -100,6 +111,8 @@ struct AppShellView: View {
     @State private var focusRestorationGeneration = 0
     @State private var focusRestorationTab: RootTab?
     @State private var focusRestorationRequest: PlaybackFocusRestorationRequest?
+    @State private var tabBarFocusRequestGeneration = 0
+    @State private var commentsTrack: Track?
 
     var body: some View {
         let navigationTab = activeNavigationTab
@@ -108,24 +121,30 @@ struct AppShellView: View {
             NavigationStack(path: pathBinding(for: navigationTab)) {
                 ZStack {
                     TVBackground()
-                    rootTabs.id(account.identityRevision)
+                    rootTabs
+                        .id(account.identityRevision)
+                        .background(
+                            TabBarFocusCoordinator(requestGeneration: tabBarFocusRequestGeneration)
+                                .allowsHitTesting(false)
+                        )
                 }
                 .navigationDestination(for: AppRoute.self, destination: routeDestination)
             }
             .environment(
                 \.playbackFocusRestorationRequest,
-                focusRestorationTab == navigationTab ? focusRestorationRequest : nil
+                focusRestorationTab == navigationTab
+                    && focusRestorationRequest?.pathDepth == presentationState(for: navigationTab).path.count
+                    ? focusRestorationRequest
+                    : nil
             )
             .environment(\.completePlaybackFocusRestoration, completeFocusRestoration)
             .disabled(nowPlayingPresentation.isPresented)
             .accessibilityHidden(nowPlayingPresentation.isPresented)
 
-            toastOverlay
-
             if nowPlayingPresentation.isPresented {
                 NowPlayingView(
-                    isActive: true,
                     activationGeneration: nowPlayingActivationGeneration,
+                    isExternalModalPresented: commentsTrack != nil,
                     onDismiss: dismissNowPlaying
                 )
                 .environment(\.openRouteFromNowPlaying, openRouteFromNowPlaying)
@@ -133,13 +152,20 @@ struct AppShellView: View {
                 .transition(nowPlayingTransition)
                 .zIndex(10)
             }
+
+            ToastOverlayView(message: toast.current)
+                .zIndex(20)
         }
         .animation(
             reduceMotion ? nil : .smooth(duration: 0.42),
             value: nowPlayingPresentation.isPresented
         )
         .environment(\.openNowPlaying, presentContextualNowPlaying)
+        .environment(\.openSongComments, { track in commentsTrack = track })
         .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: toast.current)
+        .fullScreenCover(item: $commentsTrack) { track in
+            SongCommentsView(track: track)
+        }
         .onPlayPauseCommand {
             player.togglePlayPause()
         }
@@ -182,6 +208,7 @@ struct AppShellView: View {
             focusRestorationRequest = nil
             focusRestorationTab = nil
             nowPlayingOriginFocus = nil
+            commentsTrack = nil
             _ = nowPlayingPresentation.dismiss()
             selectedTab = .library
             lastContentTab = .library
@@ -236,6 +263,7 @@ struct AppShellView: View {
                     return
                 }
                 player.play(tracks, source: source)
+                selectedTab = .nowPlaying
                 _ = presentNowPlaying(from: .tabBar)
             } catch is CancellationError {
                 return
@@ -316,22 +344,6 @@ struct AppShellView: View {
         }
     }
 
-    @ViewBuilder
-    private var toastOverlay: some View {
-        if let toast = toast.current {
-            Text(toast.text)
-                .font(.headline)
-                .padding(.horizontal, 28)
-                .padding(.vertical, 18)
-                .glassPanel(cornerRadius: 22)
-                .padding(.bottom, 48)
-                .frame(maxHeight: .infinity, alignment: .bottom)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-                .allowsHitTesting(false)
-                .zIndex(3)
-        }
-    }
-
     private var nowPlayingTransition: AnyTransition {
         .asymmetric(
             insertion: .opacity.combined(with: .scale(scale: 1.04)),
@@ -369,15 +381,24 @@ struct AppShellView: View {
             resetRootPresentation(for: destinationTab)
             selectedTab = destinationTab
             lastContentTab = destinationTab
+            Task { @MainActor in
+                await Task.yield()
+                guard !nowPlayingPresentation.isPresented,
+                      selectedTab == destinationTab,
+                      presentationState(for: destinationTab).path.isEmpty else { return }
+                tabBarFocusRequestGeneration &+= 1
+            }
             return
         }
 
         guard let origin else { return }
+        let expectedDepth = presentationState(for: destinationTab).path.count
         Task { @MainActor in
             await Task.yield()
             guard !nowPlayingPresentation.isPresented,
-                  selectedTab == destinationTab else { return }
-            requestFocusRestoration(origin, in: destinationTab)
+                  selectedTab == destinationTab,
+                  presentationState(for: destinationTab).path.count == expectedDepth else { return }
+            requestFocusRestoration(origin, pathDepth: expectedDepth, in: destinationTab)
         }
     }
 
@@ -428,11 +449,16 @@ struct AppShellView: View {
         }
     }
 
-    private func requestFocusRestoration(_ origin: PlaybackOriginFocus, in tab: RootTab) {
+    private func requestFocusRestoration(
+        _ origin: PlaybackOriginFocus,
+        pathDepth: Int,
+        in tab: RootTab
+    ) {
         focusRestorationGeneration &+= 1
         focusRestorationTab = tab
         focusRestorationRequest = PlaybackFocusRestorationRequest(
             origin: origin,
+            pathDepth: pathDepth,
             generation: focusRestorationGeneration
         )
     }
@@ -448,10 +474,14 @@ struct AppShellView: View {
         from oldPath: [AppRoute],
         to newPath: [AppRoute]
     ) {
-        guard newPath.count < oldPath.count else { return }
-        if case .mv = oldPath.last {
+        if case .mv = oldPath.last, newPath.last != oldPath.last {
             MVPlaybackController.shared.stop()
         }
+        if focusRestorationTab == tab {
+            focusRestorationRequest = nil
+            focusRestorationTab = nil
+        }
+        guard newPath.count < oldPath.count else { return }
 
         let nowPlayingReturn = nowPlayingReturnStack.last {
             $0.matches(tab: tab, parentPath: newPath)
@@ -521,5 +551,62 @@ struct AppShellView: View {
         case .cloud: CloudMusicView()
         case .settings: PlaybackSettingsView()
         }
+    }
+}
+
+/// Ensures dismissing a tab-bar-opened Now Playing overlay returns focus to the
+/// top tvOS tab bar even if the listener drilled into detail routes in between.
+private struct TabBarFocusCoordinator: UIViewRepresentable {
+    let requestGeneration: Int
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView(frame: .zero)
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        guard requestGeneration > 0,
+              context.coordinator.lastHandledGeneration != requestGeneration else { return }
+        context.coordinator.lastHandledGeneration = requestGeneration
+        DispatchQueue.main.async {
+            guard let window = uiView.window,
+                  let tabBarController = Self.findTabBarController(from: uiView) else { return }
+            let tabBar = tabBarController.tabBar
+            guard let focusSystem = UIFocusSystem.focusSystem(for: window) else { return }
+            if let focused = focusSystem.focusedItem as? UIView, focused.isDescendant(of: tabBar) {
+                return
+            }
+            focusSystem.requestFocusUpdate(to: tabBar)
+            focusSystem.updateFocusIfNeeded()
+        }
+    }
+
+    private static func findTabBarController(from view: UIView) -> UITabBarController? {
+        var responder: UIResponder? = view
+        while let current = responder {
+            if let controller = current as? UITabBarController { return controller }
+            if let controller = current as? UIViewController,
+               let found = findTabBarController(in: controller) {
+                return found
+            }
+            responder = current.next
+        }
+        return nil
+    }
+
+    private static func findTabBarController(in controller: UIViewController) -> UITabBarController? {
+        if let tab = controller as? UITabBarController { return tab }
+        for child in controller.children {
+            if let found = findTabBarController(in: child) { return found }
+        }
+        return nil
+    }
+
+    final class Coordinator {
+        var lastHandledGeneration = 0
     }
 }
