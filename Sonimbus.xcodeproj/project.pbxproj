@@ -421,7 +421,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = "App Icon & Top Shelf Image";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 2;
+				CURRENT_PROJECT_VERSION = 1;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Sonimbus/Resources/Info.plist;
@@ -430,7 +430,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.2.0;
+				MARKETING_VERSION = 1.3.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.svend.sonimbus;
 				PROVISIONING_PROFILE_SPECIFIER = "$(SONIMBUS_APP_PROFILE)";
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -448,7 +448,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = "App Icon & Top Shelf Image";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 2;
+				CURRENT_PROJECT_VERSION = 1;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Sonimbus/Resources/Info.plist;
 				CODE_SIGN_ENTITLEMENTS = Sonimbus/Resources/Sonimbus.entitlements;
@@ -456,7 +456,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.2.0;
+				MARKETING_VERSION = 1.3.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.svend.sonimbus;
 				PROVISIONING_PROFILE_SPECIFIER = "$(SONIMBUS_APP_PROFILE)";
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -505,11 +505,11 @@
             APPLICATION_EXTENSION_API_ONLY = YES;
             CODE_SIGN_STYLE = Automatic;
             CODE_SIGN_ENTITLEMENTS = Sonimbus/Resources/Sonimbus.entitlements;
-            CURRENT_PROJECT_VERSION = 2;
+            CURRENT_PROJECT_VERSION = 1;
             GENERATE_INFOPLIST_FILE = NO;
             INFOPLIST_FILE = SonimbusTopShelf/Info.plist;
             LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks", "@executable_path/../../Frameworks", );
-            MARKETING_VERSION = 1.2.0;
+            MARKETING_VERSION = 1.3.0;
             PRODUCT_BUNDLE_IDENTIFIER = com.svend.sonimbus.TopShelfExtension;
             PROVISIONING_PROFILE_SPECIFIER = "$(SONIMBUS_TOP_SHELF_PROFILE)";
             PRODUCT_NAME = "$(TARGET_NAME)";
@@ -524,11 +524,11 @@
             APPLICATION_EXTENSION_API_ONLY = YES;
             CODE_SIGN_STYLE = Automatic;
             CODE_SIGN_ENTITLEMENTS = Sonimbus/Resources/Sonimbus.entitlements;
-            CURRENT_PROJECT_VERSION = 2;
+            CURRENT_PROJECT_VERSION = 1;
             GENERATE_INFOPLIST_FILE = NO;
             INFOPLIST_FILE = SonimbusTopShelf/Info.plist;
             LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks", "@executable_path/../../Frameworks", );
-            MARKETING_VERSION = 1.2.0;
+            MARKETING_VERSION = 1.3.0;
             PRODUCT_BUNDLE_IDENTIFIER = com.svend.sonimbus.TopShelfExtension;
             PROVISIONING_PROFILE_SPECIFIER = "$(SONIMBUS_TOP_SHELF_PROFILE)";
             PRODUCT_NAME = "$(TARGET_NAME)";
